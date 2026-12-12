@@ -1115,11 +1115,11 @@ mod tests {
         // Configure XLM and USDC with heartbeat 300s, min 2 publishers.
         oracle_client.set_asset_config(&Symbol::new(&env, "XLM"), &300u64, &2u32);
         oracle_client.set_asset_config(&Symbol::new(&env, "USDC"), &300u64, &2u32);
-        // Publish prices: XLM = $0.10, USDC = $1.00 (14-decimal).
-        oracle_client.set_price(&pub1, &Symbol::new(&env, "XLM"), &1_000_000_000_000i128);
-        oracle_client.set_price(&pub2, &Symbol::new(&env, "XLM"), &1_000_000_000_000i128);
-        oracle_client.set_price(&pub1, &Symbol::new(&env, "USDC"), &10_000_000_000_000i128);
-        oracle_client.set_price(&pub2, &Symbol::new(&env, "USDC"), &10_000_000_000_000i128);
+        // Publish prices: XLM = $0.10, USDC = $1.00 (1e7-scaled USD).
+        oracle_client.set_price(&pub1, &Symbol::new(&env, "XLM"), &1_000_000i128);
+        oracle_client.set_price(&pub2, &Symbol::new(&env, "XLM"), &1_000_000i128);
+        oracle_client.set_price(&pub1, &Symbol::new(&env, "USDC"), &10_000_000i128);
+        oracle_client.set_price(&pub2, &Symbol::new(&env, "USDC"), &10_000_000i128);
 
         // Initialise each sub-contract.
         let wrapped_client = wrapped_asset::WrappedAssetClient::new(&env, &wrapped_id);

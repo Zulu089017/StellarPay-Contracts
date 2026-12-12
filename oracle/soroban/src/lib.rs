@@ -4,7 +4,8 @@
 //! a `Reflector`-style Stellar price feed adapter; the same interface
 //! works with Chainlink reflect feeds or any other signed-price source.
 //!
-//! Prices are stored as `i128` with 14 decimals of precision (e.g. `1.23` => `12_300_000_000_000`).
+//! Prices are stored as `i128` in USD per whole token scaled by `1e7`
+//! (e.g. `1.23` => `12_300_000`, matching the deploy scripts in `scripts/`).
 //! Each feed is updated by a trusted publisher; staleness is checked on read.
 //!
 //! **Multi-publisher aggregation:** each asset requires ≥ `min_publishers`
@@ -246,7 +247,8 @@ impl Oracle {
         None
     }
 
-    /// Returns the USD value (with 14 decimals) of `amount` units of `asset`.
+    /// Returns the USD value of `amount` (7-decimal token units) of `asset`,
+    /// in the same `1e7`-scaled USD units as the published prices.
     pub fn value_of(env: Env, asset: Symbol, amount: i128) -> i128 {
         let price = Self::get_price(env.clone(), asset);
         amount
@@ -419,8 +421,8 @@ mod tests {
         env.mock_all_auths();
         let (oracle, asset, pubs) = setup_with_publishers(&env, 1);
         let p1 = pubs.get(0).unwrap();
-        oracle.set_price(&p1, &asset, &1_000_000_000_000i128);
-        assert_eq!(oracle.get_price(&asset), 1_000_000_000_000i128);
+        oracle.set_price(&p1, &asset, &10_000_000i128);
+        assert_eq!(oracle.get_price(&asset), 10_000_000i128);
     }
 
     #[test]
@@ -431,11 +433,11 @@ mod tests {
         let p1 = pubs.get(0).unwrap();
         let p2 = pubs.get(1).unwrap();
         let p3 = pubs.get(2).unwrap();
-        oracle.set_price(&p1, &asset, &1_000_000_000_000i128); // 1.00
-        oracle.set_price(&p2, &asset, &1_200_000_000_000i128); // 1.20
-        oracle.set_price(&p3, &asset, &1_100_000_000_000i128); // 1.10
-                                                               // Median of [1.00, 1.10, 1.20] = 1.10
-        assert_eq!(oracle.get_price(&asset), 1_100_000_000_000i128);
+        oracle.set_price(&p1, &asset, &10_000_000i128); // $1.00
+        oracle.set_price(&p2, &asset, &12_000_000i128); // $1.20
+        oracle.set_price(&p3, &asset, &11_000_000i128); // $1.10
+                                                        // Median of [1.00, 1.10, 1.20] = 1.10
+        assert_eq!(oracle.get_price(&asset), 11_000_000i128);
     }
 
     #[test]
@@ -446,7 +448,7 @@ mod tests {
         let (oracle, asset, pubs) = setup_with_publishers(&env, 3);
         // Only publish from 1 of 3 required
         let p1 = pubs.get(0).unwrap();
-        oracle.set_price(&p1, &asset, &1_000_000_000_000i128);
+        oracle.set_price(&p1, &asset, &10_000_000i128);
         oracle.get_price(&asset);
     }
 
@@ -457,12 +459,12 @@ mod tests {
         let (oracle, asset, pubs) = setup_with_publishers(&env, 2);
         let p1 = pubs.get(0).unwrap();
         let p2 = pubs.get(1).unwrap();
-        oracle.set_price(&p1, &asset, &2_000_000_000_000i128); // $2.00
-        oracle.set_price(&p2, &asset, &3_000_000_000_000i128); // $3.00
-                                                               // Even count (2): lower-middle = 2.00
-                                                               // value_of for 100 tokens = 100 * 2e12 / 1e7 = 200e5 in 14-dec
+        oracle.set_price(&p1, &asset, &20_000_000i128); // $2.00
+        oracle.set_price(&p2, &asset, &30_000_000i128); // $3.00
+                                                        // Even count (2): lower-middle = $2.00
+                                                        // value_of for 100 tokens = 100 * $2.00 = $200 (1e7-scaled)
         let v = oracle.value_of(&asset, &1_000_000_000i128); // 100 tokens in 7-dec
-        assert_eq!(v, 200_000_000_000_000i128); // $200.00 in 14-dec
+        assert_eq!(v, 2_000_000_000i128); // $200.00 in 1e7-scaled USD
     }
 
     // ──────────────────────── INVARIANT TESTS (O-*) ────────────────────────
@@ -479,7 +481,7 @@ mod tests {
         oracle.initialize(&admin);
         let asset = Symbol::new(&env, "XLM");
         oracle.set_asset_config(&asset, &300u64, &2u32);
-        oracle.set_price(&stranger, &asset, &1_000_000_000_000i128);
+        oracle.set_price(&stranger, &asset, &10_000_000i128);
     }
 
     /// **O-3:** `set_price` with a non-positive price reverts.
@@ -508,8 +510,8 @@ mod tests {
         let p1 = pubs.get(0).unwrap();
         let p2 = pubs.get(1).unwrap();
         oracle.set_asset_config(&asset, &10u64, &2u32);
-        oracle.set_price(&p1, &asset, &1_000_000_000_000i128);
-        oracle.set_price(&p2, &asset, &1_200_000_000_000i128);
+        oracle.set_price(&p1, &asset, &10_000_000i128);
+        oracle.set_price(&p2, &asset, &12_000_000i128);
         // Advance past staleness threshold.
         env.ledger()
             .set_sequence_number(env.ledger().sequence() + 301);
@@ -536,8 +538,8 @@ mod tests {
         env.mock_all_auths();
         let (oracle, asset, pubs) = setup_with_publishers(&env, 1);
         let p1 = pubs.get(0).unwrap();
-        oracle.set_price(&p1, &asset, &5_000_000_000_000i128);
+        oracle.set_price(&p1, &asset, &50_000_000i128);
         let peeked = oracle.peek_price(&asset);
-        assert_eq!(peeked, Some(5_000_000_000_000i128));
+        assert_eq!(peeked, Some(50_000_000i128));
     }
 }

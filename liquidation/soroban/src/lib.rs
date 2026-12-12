@@ -45,8 +45,9 @@ pub struct LiquidationConfig {
     pub close_factor_bps: u32,
 }
 
-/// Protocol-wide LTV ceiling (75%) used as defense-in-depth.
-const MAX_LTV_BPS: u32 = 7_500;
+/// Liquidation gate: HF = coll_value * liq_threshold / debt_value and the
+/// position must have HF < 1 to be liquidatable. The threshold itself is read
+/// from the collateral vault per asset (default 85%).
 
 #[contract]
 pub struct Liquidation;
@@ -57,6 +58,7 @@ impl Liquidation {
         if env.storage().instance().has(&DataKey::Admin) {
             panic!("already initialized");
         }
+        Self::validate_config(&cfg);
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Config, &cfg);
@@ -65,7 +67,22 @@ impl Liquidation {
 
     pub fn set_config(env: Env, cfg: LiquidationConfig) {
         Self::require_admin(&env);
+        Self::validate_config(&cfg);
         env.storage().instance().set(&DataKey::Config, &cfg);
+    }
+
+    /// Reject economically invalid parameters at configuration time instead
+    /// of producing a contract that reverts (or over-seizes) on every call.
+    fn validate_config(cfg: &LiquidationConfig) {
+        if cfg.bonus_bps > 10_000 {
+            panic!("bonus_bps > 100%");
+        }
+        if cfg.fee_bps > 10_000 {
+            panic!("fee_bps > 100%");
+        }
+        if cfg.close_factor_bps == 0 || cfg.close_factor_bps > 10_000 {
+            panic!("close_factor_bps out of range");
+        }
     }
 
     /// Liquidate `repay_amount` of `borrower`'s debt in `debt_asset`.
@@ -81,7 +98,7 @@ impl Liquidation {
     /// # Panics
     /// - `"amount must be positive"` if `repay_amount <= 0`
     /// - `"position healthy"` if collateral_value <= debt_value (healthy position)
-    /// - `"health factor too low"` if `health_factor <= 1` (not unhealthy enough to liquidate)
+    /// - `"position healthy"` if `debt_value <= coll_value * liq_threshold / 10_000`
     /// - `"exceeds close factor"` if `repay_amount > close_factor * outstanding / 10_000`
     /// - `"insufficient collateral to seize"` if vault balance < computed seize
     /// - `"oracle price unavailable"` if oracle price cannot be read
@@ -109,7 +126,7 @@ impl Liquidation {
         let coll_balance = Self::vault_position(&env, &cfg.vault, &borrower, &collateral_asset);
 
         // ── 3. Convert to USD values using oracle prices ──
-        // Oracle returns values in 14-decimal precision via value_of().
+        // Oracle returns USD values in the deployment's 1e7 scale via value_of().
         let coll_value = Self::oracle_value(&env, &cfg.oracle, &collateral_asset, coll_balance);
         let debt_value = Self::oracle_value(&env, &cfg.oracle, &debt_asset, outstanding);
 
@@ -118,13 +135,18 @@ impl Liquidation {
         }
 
         // ── 4. Position must be liquidatable (unhealthy) ──
-        // Liquidation is allowed when debt exceeds the collateral value
-        // allowed by the effective LTV: debt_value * 10_000 > coll_value * effective_ltv_bps.
-        // This is the inverse of the controller's borrow-time LTV check.
-        let asset_ltv_bps = Self::asset_ltv_bps(&env, &cfg.pool, &collateral_asset);
-        let effective_ltv_bps = asset_ltv_bps.min(MAX_LTV_BPS) as i128;
-        let max_debt_for_collateral =
-            coll_value.checked_mul(effective_ltv_bps).expect("overflow") / 10_000i128;
+        // The vault's per-asset liquidation threshold defines when a position
+        // is underwater: HF = coll_value * liq_threshold / debt_value, and
+        // liquidation is allowed only when HF < 1. Using the borrow-time LTV
+        // here would liquidate borrowers who are still healthy by HF (for
+        // example debt at 80% of collateral with an 85% threshold), so the
+        // threshold must come from the vault, not from the pool's LTV.
+        let liq_threshold_bps = Self::asset_liq_threshold_bps(&env, &cfg.vault, &collateral_asset);
+        let effective_threshold_bps = liq_threshold_bps.min(10_000) as i128;
+        let max_debt_for_collateral = coll_value
+            .checked_mul(effective_threshold_bps)
+            .expect("overflow")
+            / 10_000i128;
         if debt_value <= max_debt_for_collateral {
             panic!("position healthy");
         }
@@ -240,24 +262,24 @@ impl Liquidation {
 
     // ──────────────────────── CROSS-CONTRACT HELPERS ────────────────────────
 
-    /// Get the USD value (14-decimal precision) of `amount` units of `asset`.
+    /// Get the USD value (1e7-scaled) of `amount` units of `asset`.
     fn oracle_value(env: &Env, oracle: &Address, asset: &Symbol, amount: i128) -> i128 {
         let fn_name = Symbol::new(env, "value_of");
         let args: Vec<Val> = soroban_sdk::vec![env, asset.into_val(env), amount.into_val(env),];
         env.invoke_contract(oracle, &fn_name, args)
     }
 
-    /// Get the spot price for `asset` from the oracle (14-decimal precision).
+    /// Get the spot price for `asset` from the oracle (1e7-scaled USD).
     fn oracle_price(env: &Env, oracle: &Address, asset: &Symbol) -> i128 {
         let fn_name = Symbol::new(env, "get_price");
         let args: Vec<Val> = soroban_sdk::vec![env, asset.into_val(env)];
         env.invoke_contract(oracle, &fn_name, args)
     }
 
-    fn asset_ltv_bps(env: &Env, pool: &Address, collateral_asset: &Symbol) -> u32 {
-        let fn_name = Symbol::new(env, "ltv_bps");
+    fn asset_liq_threshold_bps(env: &Env, vault: &Address, collateral_asset: &Symbol) -> u32 {
+        let fn_name = Symbol::new(env, "liq_threshold_bps");
         let args: Vec<Val> = soroban_sdk::vec![env, collateral_asset.into_val(env)];
-        env.invoke_contract(pool, &fn_name, args)
+        env.invoke_contract(vault, &fn_name, args)
     }
 
     fn pool_debt_of(env: &Env, pool: &Address, borrower: &Address, asset: &Symbol) -> i128 {
@@ -408,10 +430,10 @@ mod tests {
             &soroban_sdk::String::from_str(&env, "0x0"),
         );
 
-        // Configure oracle price for XLM: $1.00 in 14-decimal precision.
+        // Configure oracle price for XLM: $1.00 in the deployment's 1e7 scale.
         oracle_client.set_asset_config(&asset, &300u64, &2u32);
-        oracle_client.set_price(&pub1, &asset, &10_000_000_000_000i128); // $1.00
-        oracle_client.set_price(&pub2, &asset, &10_000_000_000_000i128);
+        oracle_client.set_price(&pub1, &asset, &10_000_000i128); // $1.00
+        oracle_client.set_price(&pub2, &asset, &10_000_000i128);
 
         // Configure the lending pool with the asset (using the real oracle).
         pool_client.add_asset(&lending_pool::AssetConfig {
@@ -821,7 +843,7 @@ mod tests {
             .liquidate(&liquidator, &borrower, &te.asset, &te.asset, &1_000i128);
     }
 
-    /// R-2: Insolvent position (LTV breached) must be liquidatable.
+    /// R-2: Insolvent position (HF below 1) must be liquidatable.
     #[test]
     fn regression_insolvent_position_liquidatable() {
         let te = setup_liq();
@@ -845,10 +867,11 @@ mod tests {
         assert!(debt_after < 10_000i128, "debt must decrease");
     }
 
-    /// R-3: Boundary - debt exactly at max allowed by LTV (75%) is healthy.
+    /// R-3: Boundary - debt exactly at the vault liquidation threshold
+    /// (default 85%) is still healthy.
     #[test]
     #[should_panic(expected = "position healthy")]
-    fn regression_boundary_ltv_exactly_at_limit() {
+    fn regression_boundary_at_liq_threshold() {
         let te = setup_liq();
         let borrower = Address::generate(&te.env);
         fund_and_approve(&te, &borrower, 10_000_000i128);
@@ -858,7 +881,7 @@ mod tests {
         te.pool_client
             .supply_collateral(&borrower, &te.asset, &10_000i128);
         te.pool_client.supply(&borrower, &te.asset, &10_000i128);
-        te.pool_client.borrow(&borrower, &te.asset, &7_500i128);
+        te.pool_client.borrow(&borrower, &te.asset, &8_500i128);
         te.vault_client
             .deposit(&te.liq_id, &borrower, &te.asset, &10_000i128);
 
@@ -866,9 +889,10 @@ mod tests {
             .liquidate(&liquidator, &borrower, &te.asset, &te.asset, &1_000i128);
     }
 
-    /// R-4: Boundary - debt just above LTV limit is liquidatable.
+    /// R-4: Boundary - debt just above the vault liquidation threshold is
+    /// liquidatable, even though it is far below 100% of collateral value.
     #[test]
-    fn regression_boundary_just_above_ltv_limit() {
+    fn regression_boundary_just_above_liq_threshold() {
         let te = setup_liq();
         let borrower = Address::generate(&te.env);
         fund_and_approve(&te, &borrower, 10_000_000i128);
@@ -878,14 +902,68 @@ mod tests {
         te.pool_client
             .supply_collateral(&borrower, &te.asset, &10_000i128);
         te.pool_client.supply(&borrower, &te.asset, &10_000i128);
-        te.pool_client.borrow(&borrower, &te.asset, &7_501i128);
+        te.pool_client.borrow(&borrower, &te.asset, &8_501i128);
         te.vault_client
             .deposit(&te.liq_id, &borrower, &te.asset, &10_000i128);
 
         let seized =
             te.liq_contract
                 .liquidate(&liquidator, &borrower, &te.asset, &te.asset, &1_000i128);
-        assert!(seized > 0, "position just above LTV should be liquidatable");
+        assert!(
+            seized > 0,
+            "position just above the liquidation threshold should be liquidatable"
+        );
+    }
+
+    /// R-8: The gate is the vault's liquidation threshold, not the pool's
+    /// borrow LTV. With a 50% threshold a 60%-of-collateral debt is
+    /// liquidatable even though it sits below the 75% borrow LTV.
+    #[test]
+    fn regression_liquidation_uses_vault_threshold() {
+        let te = setup_liq();
+        let borrower = Address::generate(&te.env);
+        fund_and_approve(&te, &borrower, 10_000_000i128);
+        let liquidator = Address::generate(&te.env);
+        fund_and_approve(&te, &liquidator, 10_000_000i128);
+
+        fund_lp(&te, 20_000i128);
+        te.pool_client
+            .supply_collateral(&borrower, &te.asset, &10_000i128);
+        te.pool_client.borrow(&borrower, &te.asset, &6_000i128);
+        te.vault_client
+            .deposit(&te.liq_id, &borrower, &te.asset, &10_000i128);
+
+        // 6,000 debt on 10,000 collateral: healthy at the 85% default.
+        te.vault_client.set_liq_threshold(&te.asset, &8_500u32);
+        let healthy =
+            te.liq_contract
+                .try_liquidate(&liquidator, &borrower, &te.asset, &te.asset, &1_000i128);
+        assert!(healthy.is_err(), "60% debt is healthy at an 85% threshold");
+
+        // Lowering the threshold to 50% makes the same position liquidatable.
+        te.vault_client.set_liq_threshold(&te.asset, &5_000u32);
+        let seized =
+            te.liq_contract
+                .liquidate(&liquidator, &borrower, &te.asset, &te.asset, &1_000i128);
+        assert!(
+            seized > 0,
+            "60% debt must be liquidatable at a 50% threshold"
+        );
+    }
+
+    /// R-9: Economically invalid configuration is rejected up front.
+    #[test]
+    #[should_panic(expected = "close_factor_bps out of range")]
+    fn regression_invalid_close_factor_rejected() {
+        let te = setup_liq();
+        te.liq_contract.set_config(&LiquidationConfig {
+            pool: te.pool_id.clone(),
+            vault: te.vault_id.clone(),
+            oracle: te.oracle_id.clone(),
+            bonus_bps: 500,
+            fee_bps: 2_000,
+            close_factor_bps: 0,
+        });
     }
 
     /// R-5: Missing oracle price must prevent liquidation.
