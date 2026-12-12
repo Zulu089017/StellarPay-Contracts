@@ -1073,6 +1073,7 @@ version = "0.1.0"
 dependencies = [
  "collateral_vault",
  "lending_pool",
+ "oracle",
  "soroban-sdk",
  "wrapped_asset",
 ]
