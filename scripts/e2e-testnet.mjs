@@ -28,10 +28,11 @@ import { fileURLToPath } from "url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONTRACTS_DIR = path.resolve(__dirname, "..");
-const ROOT = path.resolve(CONTRACTS_DIR, "..");
+// This repository owns the contracts: its root IS the contracts directory.
+const ROOT = CONTRACTS_DIR;
 const ENV_FILE = path.join(CONTRACTS_DIR, ".env");
 
-const require = createRequire(path.join(ROOT, "packages", "sdk", "package.json"));
+const require = createRequire(path.join(ROOT, "package.json"));
 const {
   Address,
   Keypair,
@@ -675,7 +676,7 @@ async function main() {
 
   const out =
     jsonOutArg ??
-    path.join(ROOT, "docs", "verification", `testnet-e2e-${report.startedAt.slice(0, 10)}.json`);
+    path.join(ROOT, "verification", `testnet-e2e-${report.startedAt.slice(0, 10)}.json`);
   mkdirSync(path.dirname(out), { recursive: true });
   writeFileSync(out, JSON.stringify(report, null, 2) + "\n");
   console.log(`\n${failures === 0 ? "✔ every step behaved as expected" : `✖ ${failures} step(s) failed`}`);

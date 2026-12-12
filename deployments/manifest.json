@@ -1,0 +1,26 @@
+{
+  "$schema": "./src/manifest.schema.json",
+  "network": "testnet",
+  "stellar": {
+    "rpc": "https://horizon-testnet.stellar.org",
+    "networkPassphrase": "Test SDF Network ; September 2015",
+    "contracts": {
+      "wrapped_asset": "CBEU47GCJ2IK3RBR2Y7Z5XVYXFIEFAKPWIO5B4IQEIZOICYM4BW6MJYC",
+      "wrapped_usdc": "CA6IYLXTUJ57X2EAZYMYN6D4EM6TE62MA72NSBHVDFVWSVWQULPO2NSO",
+      "oracle": "CBXHLNCRHAO6JPKEBKKKRCQUN6FQ4PAYB7FJH7BEMGANELPVBEAN34WU",
+      "collateral_vault": "CC5Z2WNZD2VSAC6R2HGIHJIZY5LKSGT74SQ5SLBCHGPUS4N4G56USOXH",
+      "lending_pool": "CCPTC2QKVXFA25CJRRQD7NZZ5WSA27EBWWJH4MFFKSM27SKNKB3H5JQL",
+      "liquidation": "CDG34DGA3GSYVGDIEAUJVLTX2XOD2UDAEPFBH2FGG3VUEFEQVFQR5RX7",
+      "lending_controller": "CDEVH2BOD4SMPNEORPO33A47PWN6A2IBAUETSF6U4XJ6FZ7IMMVMYZUI"
+    }
+  },
+  "evm": {
+    "ethereum": {
+      "bridge": "0x0000000000000000000000000000000000000000"
+    },
+    "polygon": {
+      "bridge": "0x0000000000000000000000000000000000000000"
+    }
+  },
+  "api": "http://localhost:4000"
+}

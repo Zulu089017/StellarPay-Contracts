@@ -1,71 +1,138 @@
-# StellarPay — Stellar (Soroban) Contracts
+# StellarPay Contracts
 
-The on-chain core of the StellarPay protocol, written in Rust for
-[Soroban](https://soroban.stellar.org/) — Stellar's smart-contract runtime.
+The on-chain core of StellarPay: a Soroban (Rust) lending protocol on Stellar
+plus the Solidity `Bridge` used on the EVM source chains.
+
+- Repository: `StellarPay-Contracts`
+- License: Apache-2.0
+- Network: Stellar Testnet (`Test SDF Network ; September 2015`)
+
+> **Status: testnet, pre-audit.** No external audit has been performed. Do not
+> deposit real assets. Known defects are listed in
+> [`DEPLOYMENTS.md`](DEPLOYMENTS.md) and the
+> [documentation repository](https://github.com/ZuLu0890/StellarPay-Documentation).
 
 ## Contracts
 
-| Contract             | Purpose                                                                                                                                                                                                                                                 |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wrapped_asset`      | Canonical wrapped token (wTKN) — mint/burn driven by the bridge                                                                                                                                                                                         |
-| `oracle`             | Price feed adapter (`Reflector`-style on-chain with publisher allow-list, median-of-≥2 aggregation and heartbeat staleness). **Not** a Chainlink feed integration and **not** a Stellar Reflect feed integration; Chainlink is planned, not integrated. |
-| `collateral_vault`   | Per-asset collateral accounting                                                                                                                                                                                                                         |
-| `lending_pool`       | Supply, borrow, repay, withdraw; interest-rate model                                                                                                                                                                                                    |
-| `liquidation`        | Automated liquidation engine                                                                                                                                                                                                                            |
-| `lending_controller` | Orchestrator + cross-chain entrypoint                                                                                                                                                                                                                   |
+| Contract             | Path                  | Purpose                                                                                   |
+| -------------------- | --------------------- | ----------------------------------------------------------------------------------------- |
+| `wrapped_asset`      | `lending/…`           | Wrapped token (wETH/wUSDC); mint is controller-gated                                      |
+| `oracle`             | `oracle/soroban`      | Publisher allow-list, median-of-≥2 aggregation, heartbeat staleness                       |
+| `collateral_vault`   | `collateral/soroban`  | Per-asset collateral positions                                                            |
+| `lending_pool`       | `lending/soroban`     | Supply, borrow, repay, withdraw; kinked interest curve                                    |
+| `liquidation`        | `liquidation/soroban` | Permissionless liquidation (close factor, bonus, fee)                                     |
+| `lending_controller` | `lending/controller`  | Orchestrator + cross-chain `wrap`/`unwrap` entry points                                   |
+| `governance`         | `governance/soroban`  | Timelocked admin/bridge updates — implemented, **not deployed**                           |
+| `rewards`            | `rewards/soroban`     | Reward accounting — implemented, **not deployed**                                         |
+| `Bridge`             | `lending/evm`         | Solidity: `lock`/`burn` on EVM, EIP-712 `release` — compiled and tested, **not deployed** |
 
-## Build
+`integration-tests/` holds cross-contract and property tests.
 
-```bash
-rustup target add wasm32v1-none
-cargo build --workspace --target wasm32v1-none --release
+## Deployed addresses (preserved, do not change)
+
+Current deployment: **2026-11-04**, 7 contracts, 6/6 WASM parity with this
+source tree. Full table, WASM hashes and transaction hashes:
+[`DEPLOYMENTS.md`](DEPLOYMENTS.md) and
+[`deployments/manifest.json`](deployments/manifest.json).
+
+```
+wrapped_asset (wETH)  CBEU47GCJ2IK3RBR2Y7Z5XVYXFIEFAKPWIO5B4IQEIZOICYM4BW6MJYC
+wrapped_usdc         CA6IYLXTUJ57X2EAZYMYN6D4EM6TE62MA72NSBHVDFVWSVWQULPO2NSO
+oracle               CBXHLNCRHAO6JPKEBKKKRCQUN6FQ4PAYB7FJH7BEMGANELPVBEAN34WU
+collateral_vault     CC5Z2WNZD2VSAC6R2HGIHJIZY5LKSGT74SQ5SLBCHGPUS4N4G56USOXH
+lending_pool         CCPTC2QKVXFA25CJRRQD7NZZ5WSA27EBWWJH4MFFKSM27SKNKB3H5JQL
+liquidation          CDG34DGA3GSYVGDIEAUJVLTX2XOD2UDAEPFBH2FGG3VUEFEQVFQR5RX7
+lending_controller   CDEVH2BOD4SMPNEORPO33A47PWN6A2IBAUETSF6U4XJ6FZ7IMMVMYZUI
 ```
 
-## Test
+Read-only check that these IDs still resolve on-chain:
 
 ```bash
-cargo test
+npm ci
+npm run verify                                   # deployments/manifest.json
+npm run verify -- --wasm-dir target/wasm32v1-none/release
 ```
 
-## Deploy to testnet
+## Prerequisites
 
-Build the WASMs (wasm32v1-none, release) and run the JS deployer:
+| Tool     | Version                  | Why                                                                 |
+| -------- | ------------------------ | ------------------------------------------------------------------- |
+| Rust     | 1.91.0 + `wasm32v1-none` | soroban-sdk 27 MSRV; see [`BUILD_ENV_NOTES.md`](BUILD_ENV_NOTES.md) |
+| Node.js  | >= 20 (CI pins 22)       | Hardhat config, deploy and verify scripts                           |
+| Python 3 | any 3.9+                 | `scripts/validate-sep1.py` (optional)                               |
+
+## Build and test
 
 ```bash
+# Soroban
+cargo build --workspace --locked --target wasm32v1-none --release
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+
+# EVM
+npm ci
+npx hardhat compile
+npx hardhat test
+
+# Shortcuts (npm scripts)
+npm run build          # soroban wasm + hardhat compile
+npm test               # cargo test + hardhat test
+npm run lint           # cargo fmt --check + clippy -D warnings
+```
+
+The Rust suite is the primary gate: 112 tests passed on 2026-11-01 with Rust
+1.91.0 / `wasm32v1-none`.
+
+## Deploy
+
+Do **not** redeploy to change nothing: addresses are referenced by the SDK, the
+backend and the frontend. A redeploy creates new contract IDs and requires
+updating all three repositories.
+
+```bash
+cp .env.example .env      # secrets are generated + funded on first run
 bash scripts/deploy-testnet.sh
 ```
 
-`scripts/deploy-testnet.mjs` (stellar-sdk v16, no stellar CLI required) funds
-the admin via friendbot, uploads the six WASMs, creates the seven contracts
-(deterministic IDs via
-`sha256(HashIdPreimage::ContractId{network_id, preimage})`, so re-runs are
-resumable), initializes them in dependency order, verifies each contract's
-on-chain instance storage, and writes `packages/sdk/src/manifest.json`,
-`stellar.toml`, and the SEP-1 hosted copy at
-`apps/web/public/.well-known/stellar.toml`. Secrets are stored in
-`contracts/.env` (gitignored). Validate the generated `stellar.toml` with:
+The script builds the WASMs, funds a fresh admin through friendbot, uploads,
+creates (deterministic salts → resumable), initializes in dependency order,
+verifies every instance has non-empty storage, and writes
+`deployments/manifest.json` + `stellar.toml`. To also update a sibling checkout:
 
 ```bash
-python3 scripts/validate-sep1.py ../stellar.toml
+STELLAR_SDK_MANIFEST_PATH=../StellarPay-SDK/src/manifest.json \
+FRONTEND_TOML_PATH=../StellarPay-Frontend/public/.well-known/stellar.toml \
+  bash scripts/deploy-testnet.sh
 ```
 
-## Architecture
-
-See [`docs/architecture.md`](../docs/architecture.md) for the full protocol
-design.
+A live lifecycle run (supply → borrow → interest → repay → withdraw → pause →
+liquidate) lives in `scripts/e2e-testnet.mjs`; its output is written to
+`verification/`.
 
 ## Layout
 
 ```
-contracts/
-├── contracts/
-│   ├── wrapped_asset/
-│   ├── oracle/
-│   ├── collateral_vault/
-│   ├── lending_pool/
-│   ├── liquidation/
-│   └── lending_controller/
-├── tests/                  # Cross-contract integration tests
-├── scripts/                # deploy-testnet.{mjs,sh} + validate-sep1.py
-└── Cargo.toml              # workspace
+lending/        soroban pool + controller + evm Bridge.sol
+collateral/     soroban vault
+oracle/         soroban price feed adapter
+liquidation/    soroban liquidation engine
+treasury/       soroban + evm treasury
+governance/     soroban governance (not deployed)
+rewards/        soroban rewards (not deployed)
+integration-tests/  cross-contract + property tests
+scripts/        deploy, e2e, verify, SEP-1 validation
+deployments/    manifest + deployment record
+verification/   testnet lifecycle evidence
 ```
+
+## Secrets
+
+`.env` is gitignored; only `.env.example` is committed. The high-value secrets
+are `STELLAR_ADMIN_SECRET` and the three attester secrets. The attester
+**public** keys are published in `DEPLOYMENTS.md`; the secret keys are never
+committed.
+
+## License
+
+Apache-2.0 — see [`LICENSE`](LICENSE).

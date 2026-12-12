@@ -5,28 +5,30 @@
 # Thin wrapper around deploy-testnet.mjs (stellar-sdk v16, no stellar CLI
 # required). Builds the WASMs for wasm32v1-none first, then runs the JS
 # deployer which handles friendbot funding, upload, create, initialize,
-# on-chain verification and writes packages/sdk/src/manifest.json + stellar.toml +
-# apps/web/public/.well-known/stellar.toml.
+# on-chain verification and writes deployments/manifest.json + stellar.toml.
+# Set FRONTEND_TOML_PATH to also refresh the SEP-1 copy the frontend serves.
 #
 #   bash scripts/deploy-testnet.sh
 #
 # Requires:
 #   • Rust toolchain with the wasm32v1-none target installed
 #     (see BUILD_ENV_NOTES.md)
-#   • `node` + `@stellar/stellar-sdk` v16 (resolved via the `sdk` package)
-#   • Secrets in contracts/.env (gitignored; auto-generated if absent)
+#   • `npm ci` in this repository (@stellar/stellar-sdk v16)
+#   • Secrets in .env (gitignored; auto-generated if absent)
 # ──────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 echo "▶ Building WASMs (wasm32v1-none, release)..."
 cargo build --workspace --locked --target wasm32v1-none --release
 
 echo "▶ Deploying to testnet via stellar-sdk v16..."
-node "${ROOT}/contracts/scripts/deploy-testnet.mjs"
+node "${REPO_ROOT}/scripts/deploy-testnet.mjs"
 
 echo "✔ Done. Artifacts written:"
-echo "  • ${ROOT}/packages/sdk/src/manifest.json"
-echo "  • ${ROOT}/stellar.toml"
-echo "  • ${ROOT}/apps/web/public/.well-known/stellar.toml (SEP-1 hosted copy)"
+echo "  • ${STELLAR_SDK_MANIFEST_PATH:-${REPO_ROOT}/deployments/manifest.json}"
+echo "  • ${STELLAR_TOML_PATH:-${REPO_ROOT}/stellar.toml}"
+if [[ -n "${FRONTEND_TOML_PATH:-}" ]]; then
+  echo "  • ${FRONTEND_TOML_PATH} (SEP-1 hosted copy)"
+fi

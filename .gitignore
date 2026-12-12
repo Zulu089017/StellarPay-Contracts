@@ -1,0 +1,33 @@
+# ────── Node / JS / TS ──────
+node_modules/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+
+# ────── Rust / Soroban ──────
+target/
+**/test_snapshots/
+**/*.rs.bk
+*.wasm
+.soroban/
+
+# ────── Solidity / Hardhat ──────
+artifacts/
+cache/
+typechain-types/
+.openzeppelin/
+
+# ────── Environment / Secrets ──────
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets.json
+
+# ────── Logs / OS ──────
+*.log
+.DS_Store
+.idea/
+.vscode/

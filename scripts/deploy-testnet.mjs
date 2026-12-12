@@ -12,7 +12,9 @@
 //   • The 6 protocol contracts are uploaded & created, then initialized in
 //     dependency order. Contract IDs are derived deterministically so re-runs
 //     are idempotent.
-//   • Writes sdk/src/manifest.json and stellar.toml with the live addresses.
+//   • Writes deployments/manifest.json and stellar.toml with the live addresses
+//     (override the targets with STELLAR_SDK_MANIFEST_PATH / STELLAR_TOML_PATH /
+//     FRONTEND_TOML_PATH, e.g. to write into a sibling StellarPay-SDK checkout).
 //
 // Contract ID derivation (verified against soroban-env-host 27 and the
 // deployed testnet ledger): the host computes
@@ -35,12 +37,12 @@ import { fileURLToPath } from "url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONTRACTS_DIR = path.resolve(__dirname, "..");
-const ROOT = path.resolve(CONTRACTS_DIR, "..");
+// This repository owns the contracts: its root IS the contracts directory.
+const ROOT = CONTRACTS_DIR;
 
-// @stellar/stellar-sdk is a dependency of the `sdk` package (pnpm workspace),
-// not the root. Anchor module resolution at sdk/package.json so this script
-// runs from anywhere in the repo.
-const require = createRequire(path.join(ROOT, "packages", "sdk", "package.json"));
+// @stellar/stellar-sdk is a devDependency of this repository, so anchor module
+// resolution at its own package.json; the script then runs from anywhere.
+const require = createRequire(path.join(ROOT, "package.json"));
 const {
   Address,
   Keypair,
@@ -53,8 +55,14 @@ const {
 } = require("@stellar/stellar-sdk");
 const ENV_FILE = path.join(CONTRACTS_DIR, ".env");
 const WASM_DIR = path.join(CONTRACTS_DIR, "target", "wasm32v1-none", "release");
-const MANIFEST_PATH = path.join(ROOT, "packages", "sdk", "src", "manifest.json");
-const STELLAR_TOML_PATH = path.join(ROOT, "stellar.toml");
+// Deployment artifacts stay inside this repository by default. Set
+// STELLAR_SDK_MANIFEST_PATH to also publish the addresses into an
+// StellarPay-SDK checkout, and FRONTEND_TOML_PATH to update the SEP-1 copy
+// served by the frontend.
+const MANIFEST_PATH =
+  process.env.STELLAR_SDK_MANIFEST_PATH ?? path.join(ROOT, "deployments", "manifest.json");
+const STELLAR_TOML_PATH = process.env.STELLAR_TOML_PATH ?? path.join(ROOT, "stellar.toml");
+const FRONTEND_TOML_PATH = process.env.FRONTEND_TOML_PATH ?? null;
 
 const RPC_URL = process.env.STELLAR_RPC ?? "https://soroban-testnet.stellar.org";
 const NETWORK_PASSPHRASE = Networks.TESTNET;
@@ -519,6 +527,7 @@ function writeArtifacts(admin, attA, attB, attC, ids) {
     // default points at a local API. Update when one is live.
     api: "http://localhost:4000",
   };
+  mkdirSync(path.dirname(MANIFEST_PATH), { recursive: true });
   writeFileSync(MANIFEST_PATH, JSON.stringify(manifest, null, 2) + "\n");
   console.log(`✔ wrote ${MANIFEST_PATH}`);
 
@@ -581,13 +590,17 @@ desc = "Wrapped USDC bridged via the StellarPay bridge."
   writeFileSync(STELLAR_TOML_PATH, toml);
   console.log(`✔ wrote ${STELLAR_TOML_PATH}`);
 
-  // SEP-1 hosting copy: the frontend serves /.well-known/stellar.toml from
-  // its `public` dir so wallets/explorers can discover StellarPay assets on
-  // https://spg.xyz. Keep it byte-identical to the canonical file.
-  const frontendToml = path.join(ROOT, "apps", "web", "public", ".well-known", "stellar.toml");
-  mkdirSync(path.dirname(frontendToml), { recursive: true });
-  writeFileSync(frontendToml, toml);
-  console.log(`✔ wrote ${frontendToml}`);
+  // SEP-1 hosting copy: the frontend serves /.well-known/stellar.toml from its
+  // `public` dir so wallets/explorers can discover StellarPay assets. Only
+  // written when FRONTEND_TOML_PATH points at that checkout; keep it
+  // byte-identical to the canonical file.
+  if (FRONTEND_TOML_PATH) {
+    mkdirSync(path.dirname(FRONTEND_TOML_PATH), { recursive: true });
+    writeFileSync(FRONTEND_TOML_PATH, toml);
+    console.log(`✔ wrote ${FRONTEND_TOML_PATH}`);
+  } else {
+    console.log("· skipped frontend SEP-1 copy (FRONTEND_TOML_PATH not set)");
+  }
 }
 
 main().catch((err) => {

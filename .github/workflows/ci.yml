@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  soroban:
+    name: Soroban (Rust)
+    runs-on: ubuntu-latest
+    env:
+      SOROBAN_SDK_BUILD_SYSTEM_SUPPORTS_SPEC_SHAKING_V2: "1"
+    steps:
+      - uses: actions/checkout@v4
+      # soroban-sdk has MSRV 1.91.0 and its build.rs rejects
+      # `wasm32-unknown-unknown` on newer toolchains, so `wasm32v1-none` is
+      # required. See BUILD_ENV_NOTES.md.
+      - uses: dtolnay/rust-toolchain@1.120.0
+        with:
+          targets: wasm32v1-none
+          components: rustfmt, clippy
+        env:
+          RUSTC_BOOTSTRAP: "1"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: soroban
+      - run: cargo fmt --all -- --check
+      - run: cargo check --workspace --locked --target wasm32v1-none --release
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  evm:
+    name: EVM (Solidity)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: actions/cache@v4
+        with:
+          path: |
+            cache
+            artifacts
+          key: hardhat-${{ hashFiles('package-lock.json') }}
+      - run: npx hardhat compile
+      - run: npx hardhat test
+      - name: Slither static analysis
+        uses: crytic/slither-action@v0.4.2
+        with:
+          target: .
+          solc-version: 0.8.24
+          # <= 0.11.4: the action image is python:3.9 and 0.11.5+ needs 3.10.
+          slither-version: 0.11.4
+          fail-on: low
+          slither-args: --filter-paths "node_modules|openzeppelin"

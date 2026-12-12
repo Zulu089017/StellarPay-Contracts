@@ -1,21 +1,42 @@
 {
-  "name": "stellar-payment-gateway-contracts",
+  "name": "@stellarpay/contracts",
+  "version": "0.1.0",
   "private": true,
+  "description": "StellarPay Soroban (Rust) and EVM (Solidity) contracts",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ZuLu0890/StellarPay-Contracts.git"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
+    "build": "npm run build:soroban && npm run compile:evm",
+    "build:soroban": "cargo build --workspace --locked --target wasm32v1-none --release",
+    "compile:evm": "hardhat compile",
     "compile": "hardhat compile",
-    "test": "hardhat test"
+    "test": "npm run test:soroban && npm run test:evm",
+    "test:soroban": "cargo test --workspace --locked",
+    "test:evm": "hardhat test",
+    "lint": "npm run lint:soroban",
+    "lint:soroban": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --locked -- -D warnings",
+    "check": "cargo check --workspace --locked --target wasm32v1-none --release",
+    "verify": "node scripts/verify-deployments.mjs",
+    "deploy:testnet": "bash scripts/deploy-testnet.sh",
+    "e2e:testnet": "node scripts/e2e-testnet.mjs",
+    "validate:sep1": "python3 scripts/validate-sep1.py stellar.toml",
+    "format": "cargo fmt --all && prettier --write \"**/*.{json,md,yml,yaml,ts}\""
   },
   "devDependencies": {
     "@nomicfoundation/hardhat-toolbox": "^5.0.0",
     "@openzeppelin/contracts": "^5.0.2",
     "@openzeppelin/contracts-upgradeable": "^5.0.2",
     "@openzeppelin/hardhat-upgrades": "^3.9.0",
+    "@stellar/stellar-sdk": "^16.2.0",
     "dotenv": "^16.4.5",
     "hardhat": "^2.29.1",
-    "ts-node": "^10.9.2",
-    "typescript": "~5.9.3"
-  },
-  "dependencies": {
+    "prettier": "^3.3.3",
     "ts-node": "^10.9.2",
     "typescript": "~5.9.3"
   }
