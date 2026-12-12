@@ -20,7 +20,7 @@ jobs:
       # soroban-sdk has MSRV 1.91.0 and its build.rs rejects
       # `wasm32-unknown-unknown` on newer toolchains, so `wasm32v1-none` is
       # required. See BUILD_ENV_NOTES.md.
-      - uses: dtolnay/rust-toolchain@1.120.0
+      - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32v1-none
           components: rustfmt, clippy
