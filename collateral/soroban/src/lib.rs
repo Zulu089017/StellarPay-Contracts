@@ -93,7 +93,6 @@ impl CollateralVault {
             {
                 let token_client = token::Client::new(&env, &token_addr);
                 #[allow(clippy::needless_borrows_for_generic_args)]
-                #[allow(clippy::needless_borrows_for_generic_args)]
                 token_client.transfer(&user, &env.current_contract_address(), &amount);
             }
         }
@@ -133,7 +132,6 @@ impl CollateralVault {
             {
                 let token_client = token::Client::new(&env, &token_addr);
                 #[allow(clippy::needless_borrows_for_generic_args)]
-                #[allow(clippy::needless_borrows_for_generic_args)]
                 token_client.transfer(&env.current_contract_address(), &user, &amount);
             }
         }
@@ -168,7 +166,6 @@ impl CollateralVault {
                 .get::<DataKey, Address>(&DataKey::TokenAddress(asset.clone()))
             {
                 let token_client = token::Client::new(&env, &token_addr);
-                #[allow(clippy::needless_borrows_for_generic_args)]
                 #[allow(clippy::needless_borrows_for_generic_args)]
                 token_client.transfer(&env.current_contract_address(), &to, &amount);
             }
