@@ -21,7 +21,7 @@ jobs:
       # `wasm32-unknown-unknown` on newer toolchains, so `wasm32v1-none` is
       # required. See BUILD_ENV_NOTES.md.
       # Pinned for reproducible WASM hashes (verification/source-build.json).
-      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: dtolnay/rust-toolchain@1.120.0
         with:
           targets: wasm32v1-none
           components: rustfmt, clippy
@@ -47,7 +47,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: dtolnay/rust-toolchain@1.120.0
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: audit
