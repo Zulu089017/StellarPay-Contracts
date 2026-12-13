@@ -267,22 +267,16 @@ impl LendingController {
     // only; production code should encode each arg as ScVal and use the
     // Soroban 21 client API. See the comment in `wrap` for details.
 
-    /// User-facing entry point: supply collateral. The controller routes the
-    /// call into the lending pool and the collateral vault.
-    /// `asset` is a Stellar asset code symbol ("XLM", "USDC") — keep it as
-    /// `Symbol` (max 9 ASCII bytes). `wrap`/`unwrap` use `BytesN<32>` for
-    /// `source_addr` because EVM addresses are 20 bytes and Solana pubkeys
-    /// are 32 bytes; Stellar asset codes are always short symbols.
+    /// User-facing entry point: supply collateral. The collateral vault is the
+    /// single source of truth for posted collateral, so this call only routes
+    /// the deposit there. (An earlier revision also called
+    /// `pool.supply_collateral`, which double-counted the same tokens.)
     pub fn supply_collateral(env: Env, user: Address, asset: Symbol, amount: i128) {
         user.require_auth();
         if amount <= 0 {
             panic!("amount must be positive");
         }
         Self::require_not_paused(&env);
-        // Cross-contract calls:
-        //   (1) collateral_vault.deposit(controller, user, asset, amount) — lock collateral (real token transfer)
-        //   (2) lending_pool.supply_collateral(user, asset, amount) — record collateral accounting for health checks
-        let pool = Self::lending_pool(&env);
         let vault = Self::collateral_vault(&env);
         let controller_addr = env.current_contract_address();
 
@@ -295,15 +289,6 @@ impl LendingController {
             amount.into_val(&env),
         ];
         let _: () = env.invoke_contract(&vault, &fn_deposit, deposit_args);
-
-        let fn_supply_collateral = Symbol::new(&env, "supply_collateral");
-        let sc_args: Vec<Val> = soroban_sdk::vec![
-            &env,
-            user.into_val(&env),
-            asset.into_val(&env),
-            amount.into_val(&env),
-        ];
-        let _: () = env.invoke_contract(&pool, &fn_supply_collateral, sc_args);
 
         Supply {
             user,
@@ -341,7 +326,7 @@ impl LendingController {
         borrow_amount: i128,
     ) {
         user.require_auth();
-        if borrow_amount <= 0 || collateral_amount <= 0 {
+        if borrow_amount <= 0 || collateral_amount < 0 {
             panic!("amount must be positive");
         }
         Self::require_not_paused(&env);
@@ -354,9 +339,8 @@ impl LendingController {
         // ── Per-asset LTV enforcement (oracle-priced, cumulative) ──
 
         // Cumulative collateral: existing vault position + the amount posted
-        // in this call. Valuing only the marginal `collateral_amount` would
-        // let a user stack borrows that each pass individually while the
-        // aggregate position breaches the LTV.
+        // in this call (which may be zero when borrowing against collateral
+        // that is already in the vault).
         let fn_position = Symbol::new(&env, "position");
         let position_args: Vec<Val> =
             soroban_sdk::vec![&env, user.into_val(&env), collateral_asset.into_val(&env),];
@@ -367,13 +351,15 @@ impl LendingController {
         let collat_value =
             Self::oracle_value_of(&env, &oracle_addr, &collateral_asset, &total_collateral);
 
-        // Cumulative debt: existing borrows + the new amount.
-        let fn_debt = Symbol::new(&env, "debt_of");
-        let debt_args: Vec<Val> =
-            soroban_sdk::vec![&env, user.into_val(&env), debt_asset.into_val(&env),];
-        let existing_debt: i128 = env.invoke_contract(&pool, &fn_debt, debt_args);
-        let total_debt = existing_debt.checked_add(borrow_amount).expect("overflow");
-        let debt_value = Self::oracle_value_of(&env, &oracle_addr, &debt_asset, &total_debt);
+        // Cumulative debt across *every* asset plus the new borrow. Ignoring
+        // existing debt in other assets would let a user stack borrows that
+        // each pass individually while the aggregate position breaches LTV.
+        let existing_debt_value = Self::total_debt_value(&env, &pool, &oracle_addr, &user);
+        let new_borrow_value =
+            Self::oracle_value_of(&env, &oracle_addr, &debt_asset, &borrow_amount);
+        let total_debt_value = existing_debt_value
+            .checked_add(new_borrow_value)
+            .expect("overflow");
 
         // Per-asset max LTV (bps) read from the pool's `AssetConfig` for the
         // collateral asset, capped by the protocol-wide ceiling as
@@ -383,8 +369,8 @@ impl LendingController {
         let asset_ltv_bps: u32 = env.invoke_contract(&pool, &fn_ltv, ltv_args);
         let effective_ltv_bps = asset_ltv_bps.min(MAX_LTV_BPS);
 
-        // require: debt_value * 10_000 <= collat_value * effective_ltv_bps
-        if debt_value.checked_mul(10_000i128).expect("overflow")
+        // require: total_debt_value * 10_000 <= collat_value * effective_ltv_bps
+        if total_debt_value.checked_mul(10_000i128).expect("overflow")
             > collat_value
                 .checked_mul(effective_ltv_bps as i128)
                 .expect("overflow")
@@ -392,16 +378,18 @@ impl LendingController {
             panic!("health factor too low");
         }
 
-        // (1) Deposit collateral into the vault on behalf of user.
-        let fn_deposit = Symbol::new(&env, "deposit");
-        let deposit_args: Vec<Val> = soroban_sdk::vec![
-            &env,
-            controller_addr.into_val(&env),
-            user.into_val(&env),
-            collateral_asset.into_val(&env),
-            collateral_amount.into_val(&env),
-        ];
-        let _: () = env.invoke_contract(&vault, &fn_deposit, deposit_args);
+        // (1) Deposit any newly posted collateral into the vault.
+        if collateral_amount > 0 {
+            let fn_deposit = Symbol::new(&env, "deposit");
+            let deposit_args: Vec<Val> = soroban_sdk::vec![
+                &env,
+                controller_addr.into_val(&env),
+                user.into_val(&env),
+                collateral_asset.into_val(&env),
+                collateral_amount.into_val(&env),
+            ];
+            let _: () = env.invoke_contract(&vault, &fn_deposit, deposit_args);
+        }
 
         // (2) Record the borrow in the lending pool via borrow_raw.
         // The pool's single-asset HF check is bypassed because the
@@ -1074,7 +1062,7 @@ impl LendingController {
 mod tests {
     #![allow(non_snake_case)] // invariant tests are named after doc IDs
     use super::*;
-    use soroban_sdk::{testutils::Address as _, String};
+    use soroban_sdk::{testutils::Address as _, token, String};
 
     /// Deploy the full constellation of contracts needed by the controller:
     /// wrapped_asset, lending_pool, and collateral_vault. Returns their
@@ -1092,6 +1080,8 @@ mod tests {
         vault: Address,
         #[allow(dead_code)]
         oracle: Address,
+        xlm_token: Address,
+        usdc_token: Address,
         ctrl: LendingControllerClient<'a>,
     }
 
@@ -1133,13 +1123,39 @@ mod tests {
             &String::from_str(&env, "0x0"),
         );
 
+        // Real SAC tokens backed by the oracle so every movement is audited.
+        let xlm_token = env
+            .register_stellar_asset_contract_v2(Address::generate(&env))
+            .address();
+        let usdc_token = env
+            .register_stellar_asset_contract_v2(Address::generate(&env))
+            .address();
+
         let pool_client = lending_pool::LendingPoolClient::new(&env, &pool_id);
         pool_client.initialize(&admin);
-        pool_client.set_skip_token_transfers(&true);
 
         let vault_client = collateral_vault::CollateralVaultClient::new(&env, &vault_id);
         vault_client.initialize(&admin);
-        vault_client.set_skip_token_transfers(&true);
+        vault_client.set_token_address(&Symbol::new(&env, "XLM"), &xlm_token);
+        vault_client.set_token_address(&Symbol::new(&env, "USDC"), &usdc_token);
+
+        // Configure USDC and seed the pool so borrow_raw can pay borrowers.
+        pool_client.add_asset(&lending_pool::AssetConfig {
+            asset: Symbol::new(&env, "USDC"),
+            collateral_vault: vault_id.clone(),
+            oracle: oracle_id.clone(),
+            ltoken: Address::generate(&env),
+            token_address: usdc_token.clone(),
+            base_rate_bps: 200,
+            slope1_bps: 1_000,
+            slope2_bps: 13_000,
+            kink_bps: 8_000,
+            reserve_factor_bps: 1_000,
+            ltv_bps: 7_500,
+        });
+        let lp = Address::generate(&env);
+        token::StellarAssetClient::new(&env, &usdc_token).mint(&lp, &1_000_000_000_000i128);
+        pool_client.supply(&lp, &Symbol::new(&env, "USDC"), &1_000_000_000_000i128);
 
         // Now deploy the controller and wire everything together.
         let ctrl_id = env.register(LendingController {}, ());
@@ -1175,8 +1191,20 @@ mod tests {
             pool: pool_id,
             vault: vault_id,
             oracle: oracle_id,
+            xlm_token,
+            usdc_token,
             ctrl,
         }
+    }
+
+    /// Mint test tokens to `user` so token movements can be exercised.
+    fn fund(te: &TestEnv<'_>, user: &Address, asset: &Symbol, amount: i128) {
+        let token_addr = if *asset == Symbol::new(&te.env, "XLM") {
+            te.xlm_token.clone()
+        } else {
+            te.usdc_token.clone()
+        };
+        token::StellarAssetClient::new(&te.env, &token_addr).mint(user, &amount);
     }
 
     /// Sign `sha256(canonical_payload)` with the given keypair and return the
@@ -1567,54 +1595,42 @@ mod tests {
 
     // ──────────────────── SUPPLY COLLATERAL (C-7) ────────────────────
 
-    /// **C-7:** `supply_collateral` cross-calls lending_pool.supply and
-    /// collateral_vault.deposit, recording the user's position.
+    /// **C-7:** `supply_collateral` routes real tokens into the collateral
+    /// vault and records the user's position. Collateral must not mint
+    /// withdrawable supply shares.
     #[test]
     fn test_C7_supply_collateral_cross_calls() {
+        let te = setup();
         let TestEnv {
             env,
             pool,
             vault,
             ctrl,
             ..
-        } = setup();
-        let user = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
+        } = &te;
+        let user = Address::generate(env);
+        let asset = Symbol::new(env, "XLM");
         let amount = 10_000i128;
 
-        // Configure the lending pool with this asset.
-        let pool_client = lending_pool::LendingPoolClient::new(&env, &pool);
-        pool_client.add_asset(&lending_pool::AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: vault.clone(),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 200,
-            slope1_bps: 1_000,
-            slope2_bps: 13_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
+        configure_asset(&te, &asset, 7_500);
+        fund(&te, &user, &asset, amount);
 
-        // Call supply_collateral via the controller.
         ctrl.supply_collateral(&user, &asset, &amount);
 
-        // Verify the lending pool recorded the supply.
-        let shares = pool_client.deposit_shares_of(&user, &asset);
+        // Collateral is not a supply position: no shares are minted.
+        let pool_client = lending_pool::LendingPoolClient::new(env, pool);
         assert_eq!(
-            shares, amount,
-            "lending_pool.supply should have minted shares"
+            pool_client.deposit_shares_of(&user, &asset),
+            0,
+            "collateral must not mint supply shares"
         );
 
-        // Verify the vault recorded the collateral.
-        let vault_client = collateral_vault::CollateralVaultClient::new(&env, &vault);
-        let pos = vault_client.position(&user, &asset);
-        assert_eq!(
-            pos, amount,
-            "collateral_vault.deposit should have recorded collateral"
-        );
+        // Tokens moved from the user to the vault.
+        let token = token::Client::new(env, &te.xlm_token);
+        assert_eq!(token.balance(&user), 0);
+        assert_eq!(token.balance(vault), amount);
+        let vault_client = collateral_vault::CollateralVaultClient::new(env, vault);
+        assert_eq!(vault_client.position(&user, &asset), amount);
     }
 
     // ──────────────────── BORROW (C-8) ────────────────────
@@ -1623,39 +1639,24 @@ mod tests {
     /// vault.deposit for collateral, and pool.borrow for debt recording.
     #[test]
     fn test_C8_borrow_cross_calls() {
+        let te = setup();
         let TestEnv {
             env,
             pool,
             vault,
             ctrl,
             ..
-        } = setup();
-        let user = Address::generate(&env);
-        let collat_asset = Symbol::new(&env, "XLM");
-        let debt_asset = Symbol::new(&env, "USDC");
+        } = &te;
+        let user = Address::generate(env);
+        let collat_asset = Symbol::new(env, "XLM");
+        let debt_asset = Symbol::new(env, "USDC");
 
-        let pool_client = lending_pool::LendingPoolClient::new(&env, &pool);
-        for asset in [collat_asset.clone(), debt_asset.clone()] {
-            pool_client.add_asset(&lending_pool::AssetConfig {
-                asset,
-                collateral_vault: vault.clone(),
-                oracle: Address::generate(&env),
-                ltoken: Address::generate(&env),
-                token_address: Address::generate(&env),
-                base_rate_bps: 200,
-                slope1_bps: 1_000,
-                slope2_bps: 13_000,
-                kink_bps: 8_000,
-                reserve_factor_bps: 1_000,
-                ltv_bps: 7_500,
-            });
-        }
+        configure_asset(&te, &collat_asset, 7_500);
+        configure_asset(&te, &debt_asset, 7_500);
+        fund(&te, &user, &collat_asset, 150_000_000i128);
 
         // Supply collateral: 100M units of XLM (at $0.10/XLM → $10M collateral value).
         ctrl.supply_collateral(&user, &collat_asset, &100_000_000i128);
-
-        // Register controller as pool operator so borrow_raw works.
-        pool_client.add_operator(&ctrl.address);
 
         // Borrow 5M USDC: cumulative collateral = 100M (supplied) + 50M
         // (posted here) = 150M XLM → $15M; debt = $5M → 33% LTV, within the
@@ -1669,7 +1670,7 @@ mod tests {
         );
 
         // Verify the vault recorded the initial supply + borrow collateral.
-        let vault_client = collateral_vault::CollateralVaultClient::new(&env, &vault);
+        let vault_client = collateral_vault::CollateralVaultClient::new(env, vault);
         let pos = vault_client.position(&user, &collat_asset);
         assert_eq!(
             pos, 150_000_000i128,
@@ -1677,6 +1678,7 @@ mod tests {
         );
 
         // Verify the borrowing was recorded.
+        let pool_client = lending_pool::LendingPoolClient::new(env, pool);
         let debt = pool_client.debt_of(&user, &debt_asset);
         assert!(debt >= 5_000_000i128, "pool should record the debt");
     }
@@ -1685,36 +1687,15 @@ mod tests {
     #[test]
     #[should_panic(expected = "health factor too low")]
     fn test_C8_borrow_without_collateral_reverts() {
-        let TestEnv {
-            env,
-            pool,
-            vault,
-            ctrl,
-            ..
-        } = setup();
-        let user = Address::generate(&env);
-        let collat_asset = Symbol::new(&env, "XLM");
-        let debt_asset = Symbol::new(&env, "USDC");
+        let te = setup();
+        let TestEnv { env, ctrl, .. } = &te;
+        let user = Address::generate(env);
+        let collat_asset = Symbol::new(env, "XLM");
+        let debt_asset = Symbol::new(env, "USDC");
 
-        let pool_client = lending_pool::LendingPoolClient::new(&env, &pool);
-        for asset in [collat_asset.clone(), debt_asset.clone()] {
-            pool_client.add_asset(&lending_pool::AssetConfig {
-                asset,
-                collateral_vault: vault.clone(),
-                oracle: Address::generate(&env),
-                ltoken: Address::generate(&env),
-                token_address: Address::generate(&env),
-                base_rate_bps: 200,
-                slope1_bps: 1_000,
-                slope2_bps: 13_000,
-                kink_bps: 8_000,
-                reserve_factor_bps: 1_000,
-                ltv_bps: 7_500,
-            });
-        }
-
-        // Register controller as pool operator.
-        pool_client.add_operator(&ctrl.address);
+        configure_asset(&te, &collat_asset, 7_500);
+        configure_asset(&te, &debt_asset, 7_500);
+        fund(&te, &user, &collat_asset, 1_000_001i128);
 
         // Post 1M XLM collateral ($0.10 each → $100k).
         ctrl.supply_collateral(&user, &collat_asset, &1_000_000i128);
@@ -1728,33 +1709,18 @@ mod tests {
     /// constant. Here XLM is configured at a strict 40% — a 30% borrow passes.
     #[test]
     fn test_C8_per_asset_ltv_from_pool_config() {
+        let te = setup();
         let TestEnv {
-            env,
-            pool,
-            vault,
-            ctrl,
-            ..
-        } = setup();
-        let user = Address::generate(&env);
-        let collat_asset = Symbol::new(&env, "XLM");
-        let debt_asset = Symbol::new(&env, "USDC");
+            env, pool, ctrl, ..
+        } = &te;
+        let user = Address::generate(env);
+        let collat_asset = Symbol::new(env, "XLM");
+        let debt_asset = Symbol::new(env, "USDC");
 
-        let pool_client = lending_pool::LendingPoolClient::new(&env, &pool);
-        // Reconfigure XLM (the collateral asset) with a STRICT 40% LTV.
-        pool_client.add_asset(&lending_pool::AssetConfig {
-            asset: collat_asset.clone(),
-            collateral_vault: vault.clone(),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 200,
-            slope1_bps: 1_000,
-            slope2_bps: 13_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 4_000,
-        });
-        pool_client.add_operator(&ctrl.address);
+        // XLM is configured with a STRICT 40% LTV.
+        configure_asset(&te, &collat_asset, 4_000);
+        configure_asset(&te, &debt_asset, 7_500);
+        fund(&te, &user, &collat_asset, 200_000_000i128);
 
         // Post 100M XLM ($10M) collateral, then borrow while posting 100M
         // more XLM ($10M) → $20M cumulative collateral.
@@ -1768,6 +1734,7 @@ mod tests {
             &6_000_000i128,
         );
 
+        let pool_client = lending_pool::LendingPoolClient::new(env, pool);
         let debt = pool_client.debt_of(&user, &debt_asset);
         assert!(debt >= 6_000_000i128, "borrow at 30% LTV must succeed");
     }
@@ -1778,32 +1745,15 @@ mod tests {
     #[test]
     #[should_panic(expected = "health factor too low")]
     fn test_C8_per_asset_ltv_exceeded_reverts() {
-        let TestEnv {
-            env,
-            pool,
-            vault,
-            ctrl,
-            ..
-        } = setup();
-        let user = Address::generate(&env);
-        let collat_asset = Symbol::new(&env, "XLM");
-        let debt_asset = Symbol::new(&env, "USDC");
+        let te = setup();
+        let TestEnv { env, ctrl, .. } = &te;
+        let user = Address::generate(env);
+        let collat_asset = Symbol::new(env, "XLM");
+        let debt_asset = Symbol::new(env, "USDC");
 
-        let pool_client = lending_pool::LendingPoolClient::new(&env, &pool);
-        pool_client.add_asset(&lending_pool::AssetConfig {
-            asset: collat_asset.clone(),
-            collateral_vault: vault.clone(),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 200,
-            slope1_bps: 1_000,
-            slope2_bps: 13_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 4_000,
-        });
-        pool_client.add_operator(&ctrl.address);
+        configure_asset(&te, &collat_asset, 4_000);
+        configure_asset(&te, &debt_asset, 7_500);
+        fund(&te, &user, &collat_asset, 200_000_000i128);
 
         ctrl.supply_collateral(&user, &collat_asset, &100_000_000i128);
         // 100M XLM posted → $20M cumulative collateral; borrowing 9M USDC
@@ -1823,32 +1773,16 @@ mod tests {
     #[test]
     #[should_panic(expected = "health factor too low")]
     fn test_C8_ltv_capped_at_protocol_ceiling() {
-        let TestEnv {
-            env,
-            pool,
-            vault,
-            ctrl,
-            ..
-        } = setup();
-        let user = Address::generate(&env);
-        let collat_asset = Symbol::new(&env, "XLM");
-        let debt_asset = Symbol::new(&env, "USDC");
+        let te = setup();
+        let TestEnv { env, ctrl, .. } = &te;
+        let user = Address::generate(env);
+        let collat_asset = Symbol::new(env, "XLM");
+        let debt_asset = Symbol::new(env, "USDC");
 
-        let pool_client = lending_pool::LendingPoolClient::new(&env, &pool);
-        pool_client.add_asset(&lending_pool::AssetConfig {
-            asset: collat_asset.clone(),
-            collateral_vault: vault.clone(),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 200,
-            slope1_bps: 1_000,
-            slope2_bps: 13_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 9_000, // 90% — above the 75% protocol-wide ceiling
-        });
-        pool_client.add_operator(&ctrl.address);
+        // 90% — above the 75% protocol-wide ceiling.
+        configure_asset(&te, &collat_asset, 9_000);
+        configure_asset(&te, &debt_asset, 7_500);
+        fund(&te, &user, &collat_asset, 200_000_000i128);
 
         ctrl.supply_collateral(&user, &collat_asset, &100_000_000i128);
         // $20M cumulative collateral; borrow 16M USDC ($16M) = 80% LTV.
@@ -1871,33 +1805,21 @@ mod tests {
     /// would have reverted.
     #[test]
     fn test_C8_existing_collateral_counts_toward_borrow_capacity() {
+        let te = setup();
         let TestEnv {
             env,
             pool,
             vault,
             ctrl,
             ..
-        } = setup();
-        let user = Address::generate(&env);
-        let collat_asset = Symbol::new(&env, "XLM");
-        let debt_asset = Symbol::new(&env, "USDC");
+        } = &te;
+        let user = Address::generate(env);
+        let collat_asset = Symbol::new(env, "XLM");
+        let debt_asset = Symbol::new(env, "USDC");
 
-        let pool_client = lending_pool::LendingPoolClient::new(&env, &pool);
-        // XLM must be configured in the pool for the `ltv_bps` read.
-        pool_client.add_asset(&lending_pool::AssetConfig {
-            asset: collat_asset.clone(),
-            collateral_vault: vault.clone(),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 200,
-            slope1_bps: 1_000,
-            slope2_bps: 13_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        pool_client.add_operator(&ctrl.address);
+        configure_asset(&te, &collat_asset, 7_500);
+        configure_asset(&te, &debt_asset, 7_500);
+        fund(&te, &user, &collat_asset, 200_000_001i128);
 
         // Previous transaction: deposit 200M XLM collateral ($20M at the
         // XLM:USDC relative price).
@@ -1907,6 +1829,7 @@ mod tests {
         // existing $20M) while posting just 1 XLM of new collateral.
         ctrl.borrow(&user, &collat_asset, &1i128, &debt_asset, &5_000_000i128);
 
+        let pool_client = lending_pool::LendingPoolClient::new(env, pool);
         let debt = pool_client.debt_of(&user, &debt_asset);
         assert!(
             debt >= 5_000_000i128,
@@ -1914,7 +1837,7 @@ mod tests {
         );
 
         // The vault position now includes the 1 unit posted in the borrow.
-        let vault_client = collateral_vault::CollateralVaultClient::new(&env, &vault);
+        let vault_client = collateral_vault::CollateralVaultClient::new(env, vault);
         assert_eq!(vault_client.position(&user, &collat_asset), 200_000_001i128);
     }
 
@@ -2242,13 +2165,18 @@ mod tests {
     /// Configure `asset` in the pool with a given LTV and register the
     /// controller as a pool operator so `borrow_raw` is permitted.
     fn configure_asset(te: &TestEnv<'_>, asset: &Symbol, ltv_bps: u32) {
+        let token_address = if *asset == Symbol::new(&te.env, "XLM") {
+            te.xlm_token.clone()
+        } else {
+            te.usdc_token.clone()
+        };
         let pool_client = lending_pool::LendingPoolClient::new(&te.env, &te.pool);
         pool_client.add_asset(&lending_pool::AssetConfig {
             asset: asset.clone(),
             collateral_vault: te.vault.clone(),
             oracle: te.oracle.clone(),
             ltoken: Address::generate(&te.env),
-            token_address: Address::generate(&te.env),
+            token_address,
             base_rate_bps: 200,
             slope1_bps: 1_000,
             slope2_bps: 13_000,
@@ -2272,6 +2200,7 @@ mod tests {
         let debt_asset = Symbol::new(env, "USDC");
         configure_asset(&te, &collat_asset, 7_500);
         configure_asset(&te, &debt_asset, 7_500);
+        fund(&te, &user, &collat_asset, 100_000_001i128);
 
         ctrl.supply_collateral(&user, &collat_asset, &100_000_000i128);
         ctrl.borrow(&user, &collat_asset, &1i128, &debt_asset, &1_000_000i128);
@@ -2302,6 +2231,7 @@ mod tests {
         let debt_asset = Symbol::new(env, "USDC");
         configure_asset(&te, &collat_asset, 7_500);
         configure_asset(&te, &debt_asset, 7_500);
+        fund(&te, &user, &collat_asset, 100_000_001i128);
 
         ctrl.supply_collateral(&user, &collat_asset, &100_000_000i128);
         ctrl.borrow(&user, &collat_asset, &1i128, &debt_asset, &500_000i128);
@@ -2335,6 +2265,7 @@ mod tests {
         let debt_asset = Symbol::new(env, "USDC");
         configure_asset(&te, &collat_asset, 7_500);
         configure_asset(&te, &debt_asset, 7_500);
+        fund(&te, &user, &collat_asset, 100_000_001i128);
 
         ctrl.supply_collateral(&user, &collat_asset, &100_000_000i128);
         // $10M collateral, $1M debt → 10% LTV.
@@ -2365,6 +2296,7 @@ mod tests {
         let debt_asset = Symbol::new(env, "USDC");
         configure_asset(&te, &collat_asset, 7_500);
         configure_asset(&te, &debt_asset, 7_500);
+        fund(&te, &user, &collat_asset, 10_000_001i128);
 
         // $1M collateral, $0.7M debt → 70% LTV (inside the limit).
         ctrl.supply_collateral(&user, &collat_asset, &10_000_000i128);
@@ -2383,6 +2315,7 @@ mod tests {
         let user = Address::generate(env);
         let collat_asset = Symbol::new(env, "XLM");
         configure_asset(&te, &collat_asset, 7_500);
+        fund(&te, &user, &collat_asset, 1_000i128);
 
         ctrl.supply_collateral(&user, &collat_asset, &1_000i128);
         ctrl.withdraw_collateral(&user, &collat_asset, &1_001i128);
@@ -2398,6 +2331,7 @@ mod tests {
         let user = Address::generate(env);
         let collat_asset = Symbol::new(env, "XLM");
         configure_asset(&te, &collat_asset, 7_500);
+        fund(&te, &user, &collat_asset, 5_000i128);
 
         ctrl.supply_collateral(&user, &collat_asset, &5_000i128);
         let withdrawn = ctrl.withdraw_collateral(&user, &collat_asset, &5_000i128);

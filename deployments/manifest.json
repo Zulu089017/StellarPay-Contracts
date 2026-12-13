@@ -2,7 +2,7 @@
   "$schema": "./src/manifest.schema.json",
   "network": "testnet",
   "stellar": {
-    "rpc": "https://horizon-testnet.stellar.org",
+    "rpc": "https://soroban-testnet.stellar.org",
     "networkPassphrase": "Test SDF Network ; September 2015",
     "contracts": {
       "wrapped_asset": "CBEU47GCJ2IK3RBR2Y7Z5XVYXFIEFAKPWIO5B4IQEIZOICYM4BW6MJYC",

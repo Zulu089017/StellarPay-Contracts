@@ -125,9 +125,8 @@ impl Liquidation {
         // ── 2. Read borrower's collateral from the vault ──
         let coll_balance = Self::vault_position(&env, &cfg.vault, &borrower, &collateral_asset);
 
-        // ── 3. Convert to USD values using oracle prices ──
+        // ── 3. Convert debt to USD using oracle prices ──
         // Oracle returns USD values in the deployment's 1e7 scale via value_of().
-        let coll_value = Self::oracle_value(&env, &cfg.oracle, &collateral_asset, coll_balance);
         let debt_value = Self::oracle_value(&env, &cfg.oracle, &debt_asset, outstanding);
 
         if debt_value <= 0 {
@@ -135,19 +134,14 @@ impl Liquidation {
         }
 
         // ── 4. Position must be liquidatable (unhealthy) ──
-        // The vault's per-asset liquidation threshold defines when a position
-        // is underwater: HF = coll_value * liq_threshold / debt_value, and
-        // liquidation is allowed only when HF < 1. Using the borrow-time LTV
-        // here would liquidate borrowers who are still healthy by HF (for
-        // example debt at 80% of collateral with an 85% threshold), so the
-        // threshold must come from the vault, not from the pool's LTV.
-        let liq_threshold_bps = Self::asset_liq_threshold_bps(&env, &cfg.vault, &collateral_asset);
-        let effective_threshold_bps = liq_threshold_bps.min(10_000) as i128;
-        let max_debt_for_collateral = coll_value
-            .checked_mul(effective_threshold_bps)
-            .expect("overflow")
-            / 10_000i128;
-        if debt_value <= max_debt_for_collateral {
+        // Aggregate every collateral asset (weighted by its vault liquidation
+        // threshold) against every debt asset. Checking only the requested
+        // collateral asset would liquidate borrowers whose *aggregate* position
+        // is still healthy but whose debt happens to exceed one collateral
+        // bucket.
+        let weighted_collateral = Self::pool_weighted_collateral(&env, &cfg.pool, &borrower);
+        let total_debt_value = Self::pool_debt_value(&env, &cfg.pool, &borrower);
+        if total_debt_value <= weighted_collateral {
             panic!("position healthy");
         }
 
@@ -276,10 +270,16 @@ impl Liquidation {
         env.invoke_contract(oracle, &fn_name, args)
     }
 
-    fn asset_liq_threshold_bps(env: &Env, vault: &Address, collateral_asset: &Symbol) -> u32 {
-        let fn_name = Symbol::new(env, "liq_threshold_bps");
-        let args: Vec<Val> = soroban_sdk::vec![env, collateral_asset.into_val(env)];
-        env.invoke_contract(vault, &fn_name, args)
+    fn pool_weighted_collateral(env: &Env, pool: &Address, borrower: &Address) -> i128 {
+        let fn_name = Symbol::new(env, "weighted_collateral_value");
+        let args: Vec<Val> = soroban_sdk::vec![env, borrower.into_val(env)];
+        env.invoke_contract(pool, &fn_name, args)
+    }
+
+    fn pool_debt_value(env: &Env, pool: &Address, borrower: &Address) -> i128 {
+        let fn_name = Symbol::new(env, "debt_value");
+        let args: Vec<Val> = soroban_sdk::vec![env, borrower.into_val(env)];
+        env.invoke_contract(pool, &fn_name, args)
     }
 
     fn pool_debt_of(env: &Env, pool: &Address, borrower: &Address, asset: &Symbol) -> i128 {
@@ -515,12 +515,13 @@ mod tests {
         );
         // LP supplies liquidity to pool
         te.pool_client.supply(&lp, &te.asset, &(collateral * 5));
-        // User supplies collateral accounting in pool and deposits to vault
+        // Pool routes the collateral into the vault (single source of truth).
         te.pool_client
             .supply_collateral(&user, &te.asset, &collateral);
-        te.vault_client
-            .deposit(&te.liq_id, &user, &te.asset, &collateral);
-        te.pool_client.borrow(&user, &te.asset, &borrow);
+        // Bypass the borrow LTV gate to model a position that turned
+        // underwater after a price move.
+        te.pool_client
+            .borrow_raw(&te.liq_id, &user, &te.asset, &borrow);
         (user, te.liq_id.clone())
     }
 
@@ -561,11 +562,10 @@ mod tests {
 
         // Set up borrower: 10,000 collateral in vault, 12,000 debt in pool
         te.pool_client
-            .supply_collateral(&borrower, &te.asset, &12_000i128);
+            .supply_collateral(&borrower, &te.asset, &10_000i128);
         te.pool_client.supply(&borrower, &te.asset, &12_000i128);
-        te.pool_client.borrow(&borrower, &te.asset, &12_000i128);
-        te.vault_client
-            .deposit(&te.liq_id, &borrower, &te.asset, &10_000i128);
+        te.pool_client
+            .borrow_raw(&te.liq_id, &borrower, &te.asset, &12_000i128);
 
         let debt_before = te.pool_client.debt_of(&borrower, &te.asset);
         assert!(debt_before >= 12_000i128, "borrower should be underwater");
@@ -618,9 +618,8 @@ mod tests {
         te.pool_client
             .supply_collateral(&borrower, &te.asset, &5_000i128);
         te.pool_client.supply(&borrower, &te.asset, &5_000i128);
-        te.pool_client.borrow(&borrower, &te.asset, &1_000i128);
-        te.vault_client
-            .deposit(&te.liq_id, &borrower, &te.asset, &5_000i128);
+        te.pool_client
+            .borrow_raw(&te.liq_id, &borrower, &te.asset, &1_000i128);
 
         te.liq_contract
             .liquidate(&liquidator, &borrower, &te.asset, &te.asset, &500i128);
@@ -637,10 +636,9 @@ mod tests {
         fund_lp(&te, 20_000i128);
 
         te.pool_client
-            .supply_collateral(&borrower, &te.asset, &12_000i128);
-        te.pool_client.borrow(&borrower, &te.asset, &10_000i128);
-        te.vault_client
-            .deposit(&te.liq_id, &borrower, &te.asset, &5_000i128);
+            .supply_collateral(&borrower, &te.asset, &5_000i128);
+        te.pool_client
+            .borrow_raw(&te.liq_id, &borrower, &te.asset, &10_000i128);
 
         // Try to liquidate 6,000 — exceeds 50% close factor (5,000 max).
         te.liq_contract
@@ -662,11 +660,10 @@ mod tests {
 
         // Underwater: 10,000 vault, 12,000 debt.
         te.pool_client
-            .supply_collateral(&borrower, &te.asset, &12_000i128);
+            .supply_collateral(&borrower, &te.asset, &10_000i128);
         te.pool_client.supply(&borrower, &te.asset, &12_000i128);
-        te.pool_client.borrow(&borrower, &te.asset, &12_000i128);
-        te.vault_client
-            .deposit(&te.liq_id, &borrower, &te.asset, &10_000i128);
+        te.pool_client
+            .borrow_raw(&te.liq_id, &borrower, &te.asset, &12_000i128);
 
         // 10% bonus, 20% fee on bonus.
         te.liq_contract.set_config(&LiquidationConfig {
@@ -700,11 +697,10 @@ mod tests {
 
         // Underwater: 10,000 vault, 12,000 debt.
         te.pool_client
-            .supply_collateral(&borrower, &te.asset, &12_000i128);
+            .supply_collateral(&borrower, &te.asset, &10_000i128);
         te.pool_client.supply(&borrower, &te.asset, &12_000i128);
-        te.pool_client.borrow(&borrower, &te.asset, &12_000i128);
-        te.vault_client
-            .deposit(&te.liq_id, &borrower, &te.asset, &10_000i128);
+        te.pool_client
+            .borrow_raw(&te.liq_id, &borrower, &te.asset, &12_000i128);
 
         let debt_before = te.pool_client.debt_of(&borrower, &te.asset);
         let seized =
@@ -732,11 +728,10 @@ mod tests {
 
         // Underwater: 10,000 vault, 12,000 debt.
         te.pool_client
-            .supply_collateral(&borrower, &te.asset, &12_000i128);
+            .supply_collateral(&borrower, &te.asset, &10_000i128);
         te.pool_client.supply(&borrower, &te.asset, &12_000i128);
-        te.pool_client.borrow(&borrower, &te.asset, &12_000i128);
-        te.vault_client
-            .deposit(&te.liq_id, &borrower, &te.asset, &10_000i128);
+        te.pool_client
+            .borrow_raw(&te.liq_id, &borrower, &te.asset, &12_000i128);
 
         // 10% bonus, 10% fee on bonus, 50% close factor
         te.liq_contract.set_config(&LiquidationConfig {
@@ -766,11 +761,10 @@ mod tests {
 
         // Underwater: 10,000 vault, 12,000 debt.
         te.pool_client
-            .supply_collateral(&borrower, &te.asset, &12_000i128);
+            .supply_collateral(&borrower, &te.asset, &10_000i128);
         te.pool_client.supply(&borrower, &te.asset, &12_000i128);
-        te.pool_client.borrow(&borrower, &te.asset, &12_000i128);
-        te.vault_client
-            .deposit(&te.liq_id, &borrower, &te.asset, &10_000i128);
+        te.pool_client
+            .borrow_raw(&te.liq_id, &borrower, &te.asset, &12_000i128);
 
         let configs = [(500u32, 2_000u32), (1_000u32, 1_000u32), (2_000u32, 500u32)];
         for (bonus_bps, fee_bps) in configs {
@@ -835,9 +829,8 @@ mod tests {
         te.pool_client
             .supply_collateral(&borrower, &te.asset, &10_000i128);
         te.pool_client.supply(&borrower, &te.asset, &10_000i128);
-        te.pool_client.borrow(&borrower, &te.asset, &5_000i128);
-        te.vault_client
-            .deposit(&te.liq_id, &borrower, &te.asset, &10_000i128);
+        te.pool_client
+            .borrow_raw(&te.liq_id, &borrower, &te.asset, &5_000i128);
 
         te.liq_contract
             .liquidate(&liquidator, &borrower, &te.asset, &te.asset, &1_000i128);
@@ -854,10 +847,9 @@ mod tests {
 
         fund_lp(&te, 20_000i128);
         te.pool_client
-            .supply_collateral(&borrower, &te.asset, &12_000i128);
-        te.pool_client.borrow(&borrower, &te.asset, &10_000i128);
-        te.vault_client
-            .deposit(&te.liq_id, &borrower, &te.asset, &5_000i128);
+            .supply_collateral(&borrower, &te.asset, &5_000i128);
+        te.pool_client
+            .borrow_raw(&te.liq_id, &borrower, &te.asset, &10_000i128);
 
         let seized =
             te.liq_contract
@@ -881,9 +873,8 @@ mod tests {
         te.pool_client
             .supply_collateral(&borrower, &te.asset, &10_000i128);
         te.pool_client.supply(&borrower, &te.asset, &10_000i128);
-        te.pool_client.borrow(&borrower, &te.asset, &8_500i128);
-        te.vault_client
-            .deposit(&te.liq_id, &borrower, &te.asset, &10_000i128);
+        te.pool_client
+            .borrow_raw(&te.liq_id, &borrower, &te.asset, &8_500i128);
 
         te.liq_contract
             .liquidate(&liquidator, &borrower, &te.asset, &te.asset, &1_000i128);
@@ -902,9 +893,8 @@ mod tests {
         te.pool_client
             .supply_collateral(&borrower, &te.asset, &10_000i128);
         te.pool_client.supply(&borrower, &te.asset, &10_000i128);
-        te.pool_client.borrow(&borrower, &te.asset, &8_501i128);
-        te.vault_client
-            .deposit(&te.liq_id, &borrower, &te.asset, &10_000i128);
+        te.pool_client
+            .borrow_raw(&te.liq_id, &borrower, &te.asset, &8_501i128);
 
         let seized =
             te.liq_contract
@@ -929,9 +919,8 @@ mod tests {
         fund_lp(&te, 20_000i128);
         te.pool_client
             .supply_collateral(&borrower, &te.asset, &10_000i128);
-        te.pool_client.borrow(&borrower, &te.asset, &6_000i128);
-        te.vault_client
-            .deposit(&te.liq_id, &borrower, &te.asset, &10_000i128);
+        te.pool_client
+            .borrow_raw(&te.liq_id, &borrower, &te.asset, &6_000i128);
 
         // 6,000 debt on 10,000 collateral: healthy at the 85% default.
         te.vault_client.set_liq_threshold(&te.asset, &8_500u32);
@@ -994,10 +983,9 @@ mod tests {
             .set_token_address(&bad_asset, &te.token_addr);
         te.pool_client
             .supply_collateral(&borrower, &bad_asset, &5_000i128);
-        te.pool_client.supply(&borrower, &bad_asset, &5_000i128);
-        te.pool_client.borrow(&borrower, &bad_asset, &10_000i128);
-        te.vault_client
-            .deposit(&te.liq_id, &borrower, &bad_asset, &5_000i128);
+        te.pool_client.supply(&borrower, &bad_asset, &10_000i128);
+        te.pool_client
+            .borrow_raw(&te.liq_id, &borrower, &bad_asset, &10_000i128);
 
         te.liq_contract
             .liquidate(&liquidator, &borrower, &bad_asset, &bad_asset, &1_000i128);
@@ -1016,10 +1004,9 @@ mod tests {
         fund_lp(&te, 30_000i128);
 
         te.pool_client
-            .supply_collateral(&borrower, &te.asset, &20_000i128);
-        te.pool_client.borrow(&borrower, &te.asset, &15_000i128);
-        te.vault_client
-            .deposit(&te.liq_id, &borrower, &te.asset, &10_000i128);
+            .supply_collateral(&borrower, &te.asset, &10_000i128);
+        te.pool_client
+            .borrow_raw(&te.liq_id, &borrower, &te.asset, &15_000i128);
 
         let seized1 =
             te.liq_contract
@@ -1048,9 +1035,8 @@ mod tests {
         te.pool_client
             .supply_collateral(&borrower, &te.asset, &10_000i128);
         te.pool_client.supply(&borrower, &te.asset, &12_000i128);
-        te.pool_client.borrow(&borrower, &te.asset, &12_000i128);
-        te.vault_client
-            .deposit(&te.liq_id, &borrower, &te.asset, &10_000i128);
+        te.pool_client
+            .borrow_raw(&te.liq_id, &borrower, &te.asset, &12_000i128);
 
         let repay = 5_000i128;
         let seized =

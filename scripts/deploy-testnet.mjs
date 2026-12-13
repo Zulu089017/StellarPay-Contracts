@@ -507,7 +507,8 @@ function writeArtifacts(admin, attA, attB, attC, ids) {
     $schema: "./manifest.schema.json",
     network: "testnet",
     stellar: {
-      rpc: "https://horizon-testnet.stellar.org",
+      // The SDK performs contract calls over Soroban RPC, not Horizon.
+      rpc: RPC_URL,
       networkPassphrase: NETWORK_PASSPHRASE,
       contracts: {
         wrapped_asset: ids.WRAPPED_ASSET,

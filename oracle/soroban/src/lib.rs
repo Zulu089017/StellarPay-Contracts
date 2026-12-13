@@ -14,13 +14,17 @@
 
 #![no_std]
 
-use soroban_sdk::{contract, contractevent, contractimpl, contracttype, Address, Env, Symbol};
+use soroban_sdk::{contract, contractevent, contractimpl, contracttype, Address, Env, Symbol, Vec};
 
-#[cfg(test)]
-use soroban_sdk::Vec;
-
-/// Time after which a price is considered stale (default: 5 minutes).
+/// Time after which a price is considered stale (default: 5 minutes,
+/// expressed in ledgers; one ledger is ~5 seconds).
 const DEFAULT_TTL: u64 = 300;
+
+/// Default maximum change between successive accepted prices, in bps. A single
+/// publisher cannot move the feed by more than 50% without an admin raising
+/// the bound. This is a circuit breaker against fat-finger and manipulation
+/// spikes, not a claim that real markets never move more than 50%.
+const DEFAULT_MAX_DEVIATION_BPS: u32 = 5_000;
 
 #[contracttype]
 #[derive(Clone)]
@@ -38,6 +42,10 @@ pub enum DataKey {
     PublisherList(u32),
     /// Number of entries in the publisher list
     PublisherListLen,
+    /// asset => last accepted price (circuit-breaker reference)
+    LastAcceptedPrice(Symbol),
+    /// asset => per-update deviation cap in bps
+    MaxDeviationBps(Symbol),
 }
 
 #[contracttype]
@@ -118,7 +126,21 @@ impl Oracle {
         );
     }
 
-    /// Publish a new price. `publisher` must be whitelisted.
+    /// Define how far a single accepted update may move the price. Admin-only.
+    pub fn set_max_deviation_bps(env: Env, asset: Symbol, bps: u32) {
+        Self::require_admin(&env);
+        if bps == 0 || bps > 10_000 {
+            panic!("max deviation out of range");
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::MaxDeviationBps(asset), &bps);
+    }
+
+    /// Publish a new price. `publisher` must be whitelisted. Updates that move
+    /// the last accepted price by more than the configured cap revert, so a
+    /// single compromised or buggy publisher cannot instantly repricing the
+    /// market by an arbitrary factor.
     pub fn set_price(env: Env, publisher: Address, asset: Symbol, price: i128) {
         publisher.require_auth();
         let ok: bool = env
@@ -133,6 +155,24 @@ impl Oracle {
             panic!("price must be positive");
         }
 
+        let max_dev = Self::max_deviation_bps(&env, &asset);
+        if let Some(last) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, i128>(&DataKey::LastAcceptedPrice(asset.clone()))
+        {
+            let diff = if price > last {
+                price - last
+            } else {
+                last - price
+            };
+            if diff.checked_mul(10_000).expect("overflow")
+                > last.checked_mul(max_dev as i128).expect("overflow")
+            {
+                panic!("price deviation too large");
+            }
+        }
+
         env.storage().persistent().set(
             &DataKey::PublisherPrice(asset.clone(), publisher.clone()),
             &price,
@@ -142,6 +182,9 @@ impl Oracle {
             &DataKey::PublisherUpdated(asset.clone(), publisher.clone()),
             &now,
         );
+        env.storage()
+            .persistent()
+            .set(&DataKey::LastAcceptedPrice(asset.clone()), &price);
 
         Price {
             asset,
@@ -149,6 +192,20 @@ impl Oracle {
             publisher,
         }
         .publish(&env);
+    }
+
+    /// Last accepted price (circuit-breaker reference), if any.
+    pub fn last_accepted_price(env: Env, asset: Symbol) -> Option<i128> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::LastAcceptedPrice(asset))
+    }
+
+    pub fn max_deviation_bps(env: &Env, asset: &Symbol) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::MaxDeviationBps(asset.clone()))
+            .unwrap_or(DEFAULT_MAX_DEVIATION_BPS)
     }
 
     /// Number of publishers who have reported a non-stale price for `asset`.
@@ -221,8 +278,13 @@ impl Oracle {
         let now: u64 = env.ledger().sequence().into();
         let ttl = cfg.heartbeat.max(DEFAULT_TTL);
 
-        // Probe publisher slots for any non-stale price.
-        for i in 0u32..16u32 {
+        // Probe every configured publisher for a non-stale price.
+        let len: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PublisherListLen)
+            .unwrap_or(0);
+        for i in 0u32..len {
             let pub_addr = Self::publisher_by_index(&env, i);
             if pub_addr.is_none() {
                 continue;
@@ -321,15 +383,16 @@ impl Oracle {
         }
     }
 
-    /// Collect non-stale prices and return the median.
+    /// Collect non-stale prices and return the median. Uses a dynamically
+    /// sized Vec: an earlier fixed 16-slot buffer would panic (or silently
+    /// mis-sort) once the admin configured more than 16 publishers.
     fn collect_median(env: &Env, cfg: &AssetConfig, ttl: u64, now: u64) -> i128 {
         let len: u32 = env
             .storage()
             .persistent()
             .get(&DataKey::PublisherListLen)
             .unwrap_or(0);
-        let mut prices: [i128; 16] = [0; 16];
-        let mut count: u32 = 0;
+        let mut prices: Vec<i128> = Vec::new(env);
 
         for i in 0u32..len {
             let pub_addr: Address = env
@@ -352,27 +415,34 @@ impl Oracle {
                     .get(&DataKey::PublisherPrice(cfg.asset.clone(), pub_addr))
                     .unwrap_or(0);
                 if price > 0 {
-                    prices[count as usize] = price;
-                    count += 1;
+                    prices.push_back(price);
                 }
             }
         }
 
+        let count = prices.len();
         if count < cfg.min_publishers {
             panic!("insufficient publisher reports");
         }
 
-        // Bubble-sort (N ≤ 16).
-        for i in 0..count {
-            for j in (i + 1)..count {
-                if prices[i as usize] > prices[j as usize] {
-                    prices.swap(i as usize, j as usize);
+        // Insertion sort (publisher lists are small; no allocation needed).
+        for i in 1..count {
+            let key = prices.get(i).unwrap();
+            let mut j = i;
+            while j > 0 {
+                let prev = prices.get(j - 1).unwrap();
+                if prev <= key {
+                    break;
                 }
+                prices.set(j, prev);
+                j -= 1;
             }
+            prices.set(j, key);
         }
+
         // Median: lower-middle for even count.
         let mid = (count - 1) / 2;
-        prices[mid as usize]
+        prices.get(mid).unwrap()
     }
 
     // ──────────────────────────── Admin ────────────────────────────

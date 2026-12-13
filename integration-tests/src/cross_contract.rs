@@ -104,11 +104,11 @@ fn deploy_protocol() -> ProtocolEnv {
     v.initialize(&admin);
     v.add_operator(&ctrl_id); // controller can deposit/withdraw/seize
     v.add_operator(&liq_id); // liquidation can seize
+    v.add_operator(&pool_id); // pool routes supply_collateral into the vault
     v.set_liq_threshold(&Symbol::new(&env, "XLM"), &8_500u32);
     v.set_liq_threshold(&Symbol::new(&env, "USDC"), &8_500u32);
     v.set_token_address(&Symbol::new(&env, "XLM"), &xlm_token_addr);
     v.set_token_address(&Symbol::new(&env, "USDC"), &usdc_token_addr);
-    v.set_skip_token_transfers(&true);
 
     // ── Initialise lending pool ──
     let p = lending_pool::LendingPoolClient::new(&env, &pool_id);
@@ -135,7 +135,6 @@ fn deploy_protocol() -> ProtocolEnv {
     // Register liquidation and controller as operators on the pool.
     p.add_operator(&liq_id);
     p.add_operator(&ctrl_id);
-    p.set_skip_token_transfers(&true);
 
     // ── Initialise controller ──
     let c = lending_controller::LendingControllerClient::new(&env, &ctrl_id);
@@ -261,12 +260,10 @@ mod tests {
     #[test]
     fn test_full_lifecycle_wrap_supply_borrow_repay_unwrap() {
         let pe = deploy_protocol();
-        // enable real token transfers for this custody-verification test
+        // Real token transfers are always enforced; allow nested SAC auth.
         pe.env.mock_all_auths_allowing_non_root_auth();
         let p = lending_pool::LendingPoolClient::new(&pe.env, &pe.pool_id);
         let v = collateral_vault::CollateralVaultClient::new(&pe.env, &pe.vault_id);
-        p.set_skip_token_transfers(&false);
-        v.set_skip_token_transfers(&false);
         let user = Address::generate(&pe.env);
         let lp = Address::generate(&pe.env);
         let xlm = Symbol::new(&pe.env, "XLM");
@@ -325,26 +322,26 @@ mod tests {
     #[test]
     fn test_full_lifecycle_with_liquidation() {
         let pe = deploy_protocol();
-        let borrower = Address::from_str(
-            &pe.env,
-            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
-        );
+        let borrower = Address::generate(&pe.env);
         let liquidator = Address::generate(&pe.env);
         let xlm = Symbol::new(&pe.env, "XLM");
 
-        // 1. Wrap tokens for borrower.
+        // 1. Wrap tokens for borrower and fund real underlying tokens.
         do_wrap(&pe, &borrower, 20_000_000_000i128, 1);
+        mint_xlm(&pe, &borrower, 20_000_000_000i128);
+        mint_xlm(&pe, &liquidator, 10_000_000_000i128);
 
-        // 2. Supply collateral via the controller (calls pool.supply + vault.deposit).
+        // 2. Supply collateral via the controller (routes into the vault).
         let c = lending_controller::LendingControllerClient::new(&pe.env, &pe.ctrl_id);
         c.supply_collateral(&borrower, &xlm, &5_000_000_000i128);
 
         // 3. Also supply more liquidity to let the pool allow borrowing.
         let p = lending_pool::LendingPoolClient::new(&pe.env, &pe.pool_id);
-        p.supply(&borrower, &xlm, &5_000_000_000i128);
+        p.supply(&borrower, &xlm, &10_000_000_000i128);
 
-        // 4. Borrow enough to be underwater against vault collateral (8B debt vs 5B vault).
-        p.borrow(&borrower, &xlm, &8_000_000_000i128);
+        // 4. Borrow enough to be underwater against vault collateral
+        //    (8B debt vs 5B vault). borrow_raw models a post-price-move state.
+        p.borrow_raw(&pe.liq_id, &borrower, &xlm, &8_000_000_000i128);
         let debt_before = p.debt_of(&borrower, &xlm);
         assert!(debt_before >= 8_000_000_000, "borrower must have debt");
 
@@ -401,14 +398,13 @@ mod tests {
     #[test]
     fn test_multi_user_isolation() {
         let pe = deploy_protocol();
-        let alice = Address::from_str(
-            &pe.env,
-            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
-        );
+        let alice = Address::generate(&pe.env);
         let bob = Address::generate(&pe.env);
         let xlm = Symbol::new(&pe.env, "XLM");
 
         let c = lending_controller::LendingControllerClient::new(&pe.env, &pe.ctrl_id);
+        mint_xlm(&pe, &alice, 10_000_000_000i128);
+        mint_xlm(&pe, &bob, 10_000_000_000i128);
 
         // Alice supplies 5,000 XLM collateral.
         c.supply_collateral(&alice, &xlm, &5_000_000_000i128);
@@ -433,10 +429,7 @@ mod tests {
     #[test]
     fn test_per_asset_ltv_across_contracts() {
         let pe = deploy_protocol();
-        let user = Address::from_str(
-            &pe.env,
-            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
-        );
+        let user = Address::generate(&pe.env);
         let xlm = Symbol::new(&pe.env, "XLM");
         let usdc = Symbol::new(&pe.env, "USDC");
 
@@ -458,6 +451,11 @@ mod tests {
 
         let c = lending_controller::LendingControllerClient::new(&pe.env, &pe.ctrl_id);
         do_wrap(&pe, &user, 400_000_000_000i128, 1);
+        mint_xlm(&pe, &user, 200_000_000_000i128);
+        // Seed USDC liquidity so the cross-asset borrow can be paid out.
+        let lp = Address::generate(&pe.env);
+        mint_usdc(&pe, &lp, 100_000_000_000i128);
+        p.supply(&lp, &usdc, &50_000_000_000i128);
         c.supply_collateral(&user, &xlm, &100_000_000_000i128);
 
         // Borrow 6B USDC while posting 100B more XLM: cumulative collateral
@@ -490,7 +488,7 @@ mod tests {
         let xlm = Symbol::new(&pe.env, "XLM");
 
         do_wrap(&pe, &user, 1_000_000_000_000i128, 1);
-        let c = lending_controller::LendingControllerClient::new(&pe.env, &pe.ctrl_id);
+        mint_xlm(&pe, &user, 1_000_000_000_000i128);
         let p = lending_pool::LendingPoolClient::new(&pe.env, &pe.pool_id);
 
         let mut total_supplied: i128 = 0;
@@ -499,8 +497,8 @@ mod tests {
         for _ in 0..50 {
             let amount = rng.gen_amount(1, 10_000_000);
             if rng.gen_bool() {
-                // Supply
-                c.supply_collateral(&user, &xlm, &amount);
+                // Supply shares (this is a supply test, not collateral).
+                p.supply(&user, &xlm, &amount);
                 let shares = p.deposit_shares_of(&user, &xlm);
                 let new_total = p.total_deposit(&xlm);
                 assert!(
@@ -544,6 +542,8 @@ mod tests {
 
         // Supply liquidity (for L-1 invariant) and collateral (for HF).
         let lp = Address::generate(&pe.env);
+        mint_xlm(&pe, &lp, 200_000_000_000i128);
+        mint_xlm(&pe, &user, 100_000_000_000i128);
         p.supply(&lp, &xlm, &100_000_000_000i128);
         c.supply_collateral(&user, &xlm, &50_000_000_000i128);
 
@@ -628,11 +628,12 @@ mod tests {
             let collat = rng.gen_amount(1_000, 50_000);
             let debt = collat * 3 / 2; // intentionally underwater, still seizable
 
+            mint_xlm(&pe, &borrower, collat + debt);
+            mint_xlm(&pe, &liquidator, debt);
+
             p.supply_collateral(&borrower, &xlm, &collat);
             p.supply(&borrower, &xlm, &debt); // provide enough liquidity
-            p.borrow(&borrower, &xlm, &debt);
-            // Manually deposit into the vault to simulate controller flow.
-            v.deposit(&pe.ctrl_id, &borrower, &xlm, &collat);
+            p.borrow_raw(&pe.liq_id, &borrower, &xlm, &debt);
 
             // Position is debt > collat → underwater.
             let coll_before = v.position(&borrower, &xlm);
@@ -695,6 +696,9 @@ mod tests {
         o.initialize(&admin);
         let asset = Symbol::new(&env, "XLM");
         o.set_asset_config(&asset, &300u64, &2u32);
+        // Widen the circuit breaker for the random walk below; updates stay
+        // within ±20% of a fixed base, so they remain realistic.
+        o.set_max_deviation_bps(&asset, &10_000u32);
 
         // Register exactly 3 publishers.
         let p1 = Address::generate(&env);
@@ -704,20 +708,20 @@ mod tests {
         o.add_publisher(&p2);
         o.add_publisher(&p3);
 
+        let base = 50_000_000_000_000i128;
         for _ in 0..50 {
-            let price1 = rng.gen_amount(1, 100_000_000_000_000); // up to $10k
-            let price2 = rng.gen_amount(1, 100_000_000_000_000);
-            let price3 = rng.gen_amount(1, 100_000_000_000_000);
+            let price1 = rng.gen_amount(base * 8 / 10, base * 12 / 10);
+            let price2 = rng.gen_amount(base * 8 / 10, base * 12 / 10);
+            let price3 = rng.gen_amount(base * 8 / 10, base * 12 / 10);
 
-            o.set_price(&p1, &asset, &price1);
-            o.set_price(&p2, &asset, &price2);
-            o.set_price(&p3, &asset, &price3);
-
-            let median = o.get_price(&asset);
-
-            // Compute expected median manually.
             let mut arr = [price1, price2, price3];
             arr.sort();
+            // Publish in ascending order so each hop stays inside the cap.
+            o.set_price(&p1, &asset, &arr[0]);
+            o.set_price(&p2, &asset, &arr[1]);
+            o.set_price(&p3, &asset, &arr[2]);
+
+            let median = o.get_price(&asset);
             let expected = arr[1]; // middle of 3
             assert_eq!(
                 median, expected,
@@ -747,18 +751,21 @@ mod tests {
         o.add_publisher(&p3);
         o.add_publisher(&p4);
         o.set_asset_config(&asset, &300u64, &2u32); // only need 2
+        o.set_max_deviation_bps(&asset, &10_000u32);
 
+        let base = 50_000_000_000_000i128;
         for _ in 0..50 {
             let mut prices: Vec<i128> = (0..4)
-                .map(|_| rng.gen_amount(1, 50_000_000_000_000))
+                .map(|_| rng.gen_amount(base * 8 / 10, base * 12 / 10))
                 .collect();
+            prices.sort();
+            // Publish ascending so each hop stays inside the deviation cap.
             o.set_price(&p1, &asset, &prices[0]);
             o.set_price(&p2, &asset, &prices[1]);
             o.set_price(&p3, &asset, &prices[2]);
             o.set_price(&p4, &asset, &prices[3]);
 
             let median = o.get_price(&asset);
-            prices.sort();
             // Lower-middle of 4 = prices[1] (index 1 = (4-1)/2).
             let expected = prices[1];
             assert_eq!(median, expected, "even-count median should be lower-middle");

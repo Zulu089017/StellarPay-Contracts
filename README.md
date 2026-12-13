@@ -10,7 +10,7 @@ plus the Solidity `Bridge` used on the EVM source chains.
 > **Status: testnet, pre-audit.** No external audit has been performed. Do not
 > deposit real assets. Known defects are listed in
 > [`DEPLOYMENTS.md`](DEPLOYMENTS.md) and the
-> [documentation repository](https://github.com/ZuLu0890/StellarPay-Documentation).
+> [documentation repository](https://github.com/Zulu089017/StellarPay-Documentation).
 
 ## Contracts
 
@@ -30,9 +30,11 @@ plus the Solidity `Bridge` used on the EVM source chains.
 
 ## Deployed addresses (preserved, do not change)
 
-Current deployment: **2026-11-04**, 7 contracts, 6/6 WASM parity with this
-source tree. Full table, WASM hashes and transaction hashes:
-[`DEPLOYMENTS.md`](DEPLOYMENTS.md) and
+Current deployment: **2026-11-04 snapshot** (7 contracts, built with
+soroban-sdk 27.0.6). The current tree pins **soroban-sdk 29.0.1**, so its build
+hashes differ from what is live; parity is **not** claimed for the current
+source until an authorized redeploy is independently verified. Full table, WASM
+hashes and transaction hashes: [`DEPLOYMENTS.md`](DEPLOYMENTS.md) and
 [`deployments/manifest.json`](deployments/manifest.json).
 
 ```

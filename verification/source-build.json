@@ -1,0 +1,58 @@
+{
+  "description": "Reproducible hashes for the Soroban workspace built from this revision. Generated on 2026-12-13; re-generate with `node scripts/check-source-build.mjs --write` after an intentional contract change.",
+  "soroban_sdk": "29.0.1",
+  "rustc": "1.91.0",
+  "cargo": "1.91.0",
+  "target": "wasm32v1-none",
+  "profile": "release",
+  "build_env": {
+    "SOROBAN_SDK_BUILD_SYSTEM_SUPPORTS_SPEC_SHAKING_V2": "1"
+  },
+  "spec_shaking": false,
+  "deployed_parity": {
+    "verified": false,
+    "reason": "The testnet deployment named in deployments/manifest.json was built with soroban-sdk 27.0.6 and stellar-cli spec shaking. This tree pins soroban-sdk 29.0.1, so local hashes differ by design. Parity with the live deployment cannot be claimed until contracts are redeployed with explicit authorization and the installed hashes are re-read from the network."
+  },
+  "contracts": {
+    "collateral_vault": {
+      "wasm": "collateral_vault.wasm",
+      "sha256": "7f147d5edb1f5484503cb680568fade0d610679f080696ddda96833a35b80b8f",
+      "bytes": 21293
+    },
+    "governance": {
+      "wasm": "governance.wasm",
+      "sha256": "6ac44478543e1d88acd7db9773b294ad5325be2c5ae3851d777a192036a1d5bb",
+      "bytes": 23890
+    },
+    "lending_controller": {
+      "wasm": "lending_controller.wasm",
+      "sha256": "89bc14aeb161ea22331d56bb06ec277dda2386fab8c1e0d3b47c3a79df3f5282",
+      "bytes": 51448
+    },
+    "lending_pool": {
+      "wasm": "lending_pool.wasm",
+      "sha256": "b056f2a97dcdda2d2aca48b049298898b2ac07a68b86d77b68fe96029527ea60",
+      "bytes": 53778
+    },
+    "liquidation": {
+      "wasm": "liquidation.wasm",
+      "sha256": "640d6ac78a5a1416ef9bc4616409e4898f60d1a3633a37fa4ebf368dcb569081",
+      "bytes": 22098
+    },
+    "oracle": {
+      "wasm": "oracle.wasm",
+      "sha256": "68fda27d649cd7267259a00876420f8b6a835621227eda7e5f57c5f07e57c242",
+      "bytes": 26676
+    },
+    "rewards": {
+      "wasm": "rewards.wasm",
+      "sha256": "ed885c2360804337b23187032d0111e12a753e1d7403b3da02ee01f7f3411199",
+      "bytes": 23901
+    },
+    "wrapped_asset": {
+      "wasm": "wrapped_asset.wasm",
+      "sha256": "95bb71455f0c50d67766ea9e540a1cbbd084387acc2f738f75084f39153ea119",
+      "bytes": 18695
+    }
+  }
+}

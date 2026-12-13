@@ -5,7 +5,7 @@
 //! protocol invariants from `docs/invariants.md` hold at every step.
 //! Failures are reproducible: the PRNG seed is logged on panic.
 
-use soroban_sdk::{testutils::Address as _, Address, Env, Symbol};
+use soroban_sdk::{testutils::Address as _, token, Address, Env, Symbol};
 
 use super::fuzz::FuzzRng;
 
@@ -19,27 +19,39 @@ fn deploy_minimal(
     wrapped_asset::WrappedAssetClient<'_>,
     Address, // pool_id — needed as operator for vault calls
     Symbol,
+    Address, // underlying SAC token address
 ) {
     let admin = Address::generate(&env);
     let vault_id = env.register(collateral_vault::CollateralVault {}, ());
     let pool_id = env.register(lending_pool::LendingPool {}, ());
     let wrapped_id = env.register(wrapped_asset::WrappedAsset {}, ());
+    let oracle_id = env.register(oracle::Oracle {}, ());
+    let token_addr = env
+        .register_stellar_asset_contract_v2(Address::generate(env))
+        .address();
+
+    let asset = Symbol::new(env, "XLM");
+
+    let o = oracle::OracleClient::new(env, &oracle_id);
+    o.initialize(&admin);
+    let publisher = Address::generate(env);
+    o.add_publisher(&publisher);
+    o.set_asset_config(&asset, &300u64, &1u32);
+    o.set_price(&publisher, &asset, &10_000_000i128); // $1.00
 
     let v = collateral_vault::CollateralVaultClient::new(env, &vault_id);
     v.initialize(&admin);
-    v.set_skip_token_transfers(&true);
+    v.set_token_address(&asset, &token_addr);
     v.add_operator(&pool_id); // pool is operator
 
     let p = lending_pool::LendingPoolClient::new(env, &pool_id);
     p.initialize(&admin);
-    p.set_skip_token_transfers(&true);
-    let asset = Symbol::new(env, "XLM");
     p.add_asset(&lending_pool::AssetConfig {
         asset: asset.clone(),
         collateral_vault: vault_id,
-        oracle: Address::generate(env),
+        oracle: oracle_id,
         ltoken: Address::generate(env),
-        token_address: Address::generate(env),
+        token_address: token_addr.clone(),
         base_rate_bps: 200,
         slope1_bps: 1_000,
         slope2_bps: 13_000,
@@ -59,7 +71,11 @@ fn deploy_minimal(
         &soroban_sdk::String::from_str(env, "0x0"),
     );
 
-    (p, v, w, pool_id, asset)
+    (p, v, w, pool_id, asset, token_addr)
+}
+
+fn mint(env: &Env, token_addr: &Address, to: &Address, amount: i128) {
+    token::StellarAssetClient::new(env, token_addr).mint(to, &amount);
 }
 
 /// Operations we can randomly sample.
@@ -109,10 +125,11 @@ mod tests {
     fn prop_lending_pool_random_ops() {
         let env = Env::default();
         env.mock_all_auths();
-        let (p, v, _w, pool_id, asset) = deploy_minimal(&env);
+        let (p, v, _w, pool_id, asset, token_addr) = deploy_minimal(&env);
 
         let mut rng = FuzzRng::from_env(&env);
         let user = Address::generate(&env);
+        mint(&env, &token_addr, &user, 10_000_000_000i128);
 
         // Give the user some initial collateral so borrows can succeed.
         let mut collat_balance: i128 = 100_000_000;
@@ -214,18 +231,24 @@ mod tests {
 
         let admin = Address::generate(&env);
         let op = Address::generate(&env);
+        let token_addr = env
+            .register_stellar_asset_contract_v2(Address::generate(&env))
+            .address();
         let v = collateral_vault::CollateralVaultClient::new(
             &env,
             &env.register(collateral_vault::CollateralVault {}, ()),
         );
         v.initialize(&admin);
-        v.set_skip_token_transfers(&true);
+        v.set_token_address(&Symbol::new(&env, "XLM"), &token_addr);
         v.add_operator(&op);
 
         let asset = Symbol::new(&env, "XLM");
 
         // Track multiple users.
         let users: Vec<Address> = (0..5).map(|_| Address::generate(&env)).collect();
+        for user in users.iter() {
+            mint(&env, &token_addr, user, 100_000_000i128);
+        }
         let mut balances: Vec<i128> = vec![0; 5];
 
         for step in 0..100 {
@@ -265,9 +288,10 @@ mod tests {
     fn prop_health_factor_monotonic() {
         let env = Env::default();
         env.mock_all_auths();
-        let (p, _v, _w, _pool_id, asset) = deploy_minimal(&env);
+        let (p, _v, _w, _pool_id, asset, token_addr) = deploy_minimal(&env);
         let mut rng = FuzzRng::from_env(&env);
         let user = Address::generate(&env);
+        mint(&env, &token_addr, &user, 1_000_000_000i128);
 
         // Post substantial collateral.
         p.supply_collateral(&user, &asset, &10_000i128);
@@ -304,9 +328,10 @@ mod tests {
     fn prop_repay_bounded() {
         let env = Env::default();
         env.mock_all_auths();
-        let (p, _v, _w, _pool_id, asset) = deploy_minimal(&env);
+        let (p, _v, _w, _pool_id, asset, token_addr) = deploy_minimal(&env);
         let mut rng = FuzzRng::from_env(&env);
         let user = Address::generate(&env);
+        mint(&env, &token_addr, &user, 1_000_000_000i128);
 
         p.supply_collateral(&user, &asset, &10_000i128);
         p.supply(&user, &asset, &100_000i128);

@@ -1,0 +1,47 @@
+name: Deployment parity (manual)
+
+# Manual, read-only gate: rebuild the workspace from the current commit and
+# compare local WASM hashes with the code installed on testnet.
+#
+# This is intentionally NOT part of PR CI: the live deployment predates the
+# current source (soroban-sdk 27.0.6 vs 29.0.1), so the gate fails by design
+# until an authorized redeploy installs the current WASM. Run it after a
+# redeploy to prove parity; it never signs or submits transactions.
+
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  SOROBAN_SDK_BUILD_SYSTEM_SUPPORTS_SPEC_SHAKING_V2: "1"
+
+jobs:
+  parity:
+    name: Source vs testnet WASM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.91.0
+        with:
+          targets: wasm32v1-none
+        env:
+          RUSTC_BOOTSTRAP: "1"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: cargo build --workspace --locked --target wasm32v1-none --release
+      - name: Compare installed WASM with local build
+        run: |
+          node scripts/verify-deployments.mjs \
+            --wasm-dir target/wasm32v1-none/release \
+            --strict
+      - name: Record result
+        if: always()
+        run: node scripts/verify-deployments.mjs --json --wasm-dir target/wasm32v1-none/release > parity-result.json || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: parity-result
+          path: parity-result.json

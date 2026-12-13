@@ -1,12 +1,39 @@
 //! # Lending Pool
 //!
-//! Supply/borrow/repay/withdraw for each supported asset. Issues
-//! interest-bearing share tokens (lTKN) per asset. The interest rate
-//! is a kinked linear model: rate = base + slope * utilization, with
-//! a steeper slope past the kink (k=80%).
+//! Supply/borrow/repay/withdraw for each supported asset. Suppliers receive
+//! interest-bearing shares (lTKN accounting); the interest rate is a kinked
+//! linear model: rate = base + slope * utilization, with a steeper slope past
+//! the kink (k=80%).
 //!
-//! Calls the `collateral_vault` to track posted collateral and
-//! the `oracle` to value positions.
+//! ## Custody
+//!
+//! Every state-changing entry point moves real tokens:
+//!
+//! * `supply` transfers `amount` from the supplier to this contract.
+//! * `withdraw` transfers the pro-rata redemption value from this contract to
+//!   the supplier, limited by the contract's actual token balance.
+//! * `borrow` transfers the borrowed amount from this contract to the borrower.
+//! * `repay` transfers the repaid amount from the payer to this contract.
+//! * `supply_collateral` / `withdraw_collateral` route through the collateral
+//!   vault, which is the single source of truth for posted collateral.
+//!
+//! Soroban rolls back all storage writes and token transfers when a call
+//! panics, so every operation is atomic. There is no "skip transfers" switch:
+//! the contract either moves assets or fails.
+//!
+//! ## Accounting
+//!
+//! `TotalDeposit(asset)` is the suppliers' claim on the pool (principal plus
+//! accrued supplier interest, net of reserves). `TotalBorrow(asset)` is the
+//! borrowers' outstanding debt including accrued interest. The borrow index is
+//! 1e18-scaled and monotonically non-decreasing. Interest accrual increases
+//! both figures; the reserve cut is tracked separately in `Reserve(asset)`.
+//!
+//! Collateral is *not* stored here. It is held by the `collateral_vault`
+//! contract, which the pool reads through cross-contract calls. This keeps
+//! supply shares (a claim on lent assets) strictly separate from collateral (a
+//! security deposit), which was a critical double-counting defect in earlier
+//! revisions.
 
 #![no_std]
 
@@ -14,44 +41,52 @@ mod pause;
 use pause::{is_paused, require_not_paused, set_paused};
 
 use soroban_sdk::{
-    contract, contractevent, contractimpl, contracttype, token, Address, Env, Symbol,
+    contract, contractevent, contractimpl, contracttype, token, Address, Env, IntoVal, Symbol, Val,
+    Vec,
 };
 
-/// Virtual shares offset to defeat the first-depositor share-inflation
-/// attack. Both VIRTUAL_SHARES and VIRTUAL_DEPOSIT are set to 1M (7-decimal
-/// units = 0.1 XLM) so the first real share price is always ~1.0.
-/// Without this offset, a first depositor could donate 1 unit and skew the
-/// share price, diluting later depositors.
-const VIRTUAL_SHARES: i128 = 1_000_000;
-const VIRTUAL_DEPOSIT: i128 = 1_000_000;
+/// Virtual shares / assets offset used by the share-price math. One unit is
+/// enough to make the first share price well-defined and defeats the classic
+/// first-depositor donation attack (donations are not credited to
+/// `TotalDeposit`, so they cannot inflate the share price).
+const VIRTUAL_SHARES: i128 = 1;
+const VIRTUAL_DEPOSIT: i128 = 1;
+
+/// Fixed-point scale for the borrow index.
+const INDEX_SCALE: i128 = 1_000_000_000_000_000_000;
+/// Basis-point denominator.
+const BPS_DENOM: i128 = 10_000;
+/// Ledger close time used for interest accrual (~5 seconds).
+const LEDGER_SECS: i128 = 5;
+/// Seconds per year (365 days).
+const YEAR_SECS: i128 = 31_536_000;
 
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
     Admin,
-    /// address authorized to operate on behalf (repay_on_behalf, etc.)
+    /// address authorized to operate on behalf (borrow_raw, repay_on_behalf)
     Operator(Address),
     /// asset => `AssetConfig`
     AssetConfig(Symbol),
-    /// asset => total deposits
+    /// asset => suppliers' claim (principal + net interest)
     TotalDeposit(Symbol),
-    /// asset => total borrows
+    /// asset => borrowers' outstanding debt (principal + interest)
     TotalBorrow(Symbol),
     /// asset => last accumulated index (1e18)
     BorrowIndex(Symbol),
-    /// (user, asset) => deposit shares
+    /// (user, asset) => supply shares
     DepositShares(Address, Symbol),
     /// (user, asset) => `BorrowerSnapshot { principal, index }`
     Borrower(Address, Symbol),
     /// asset => last ledger sequence that interest was accrued
     LastAccrual(Symbol),
-    /// asset => total deposit shares (separate from total_deposit to avoid
-    /// the first-depositor share-inflation attack)
+    /// asset => total supply shares
     TotalDepositShares(Symbol),
+    /// asset => protocol reserves (cash, not part of suppliers' claim)
+    Reserve(Symbol),
     /// ordered list of configured assets (for cross-asset risk aggregation)
     Assets,
-    /// When true, skip real token transfers (test/accounting mode). Default false.
-    SkipTokenTransfers,
 }
 
 #[contracttype]
@@ -60,7 +95,7 @@ pub struct AssetConfig {
     pub asset: Symbol,
     pub collateral_vault: Address,
     pub oracle: Address,
-    pub ltoken: Address,        // share-token contract
+    pub ltoken: Address,        // share-token contract (accounting only today)
     pub token_address: Address, // underlying asset token contract (SAC)
     pub base_rate_bps: u32,
     pub slope1_bps: u32,
@@ -73,8 +108,18 @@ pub struct AssetConfig {
 #[contracttype]
 #[derive(Clone)]
 pub struct BorrowerSnapshot {
-    pub principal: i128, // in 7-decimal units
+    pub principal: i128, // debt in units of the index recorded below
     pub index: i128,     // 1e18
+}
+
+/// Aggregate risk figures for a borrower, valued in the oracle's 1e7-scaled
+/// USD units. `weighted_collateral` applies each asset's liquidation threshold.
+#[contracttype]
+#[derive(Clone)]
+pub struct PositionValue {
+    pub collateral_value: i128,
+    pub weighted_collateral_value: i128,
+    pub debt_value: i128,
 }
 
 // ──────────────────────── Events ────────────────────────
@@ -82,6 +127,37 @@ pub struct BorrowerSnapshot {
 #[contractevent(data_format = "vec")]
 pub struct PauseToggled {
     paused: bool,
+}
+
+#[contractevent(data_format = "vec")]
+pub struct Supplied {
+    user: Address,
+    asset: Symbol,
+    amount: i128,
+    shares: i128,
+}
+
+#[contractevent(data_format = "vec")]
+pub struct Withdrawn {
+    user: Address,
+    asset: Symbol,
+    amount: i128,
+    shares: i128,
+}
+
+#[contractevent(data_format = "vec")]
+pub struct Borrowed {
+    user: Address,
+    asset: Symbol,
+    amount: i128,
+}
+
+#[contractevent(data_format = "vec")]
+pub struct Repaid {
+    payer: Address,
+    borrower: Address,
+    asset: Symbol,
+    amount: i128,
 }
 
 #[contractevent(data_format = "vec")]
@@ -98,6 +174,21 @@ pub struct CollateralWithdrawn {
     amount: i128,
 }
 
+#[contractevent(data_format = "vec")]
+pub struct ReserveWithdrawn {
+    asset: Symbol,
+    to: Address,
+    amount: i128,
+}
+
+#[contractevent(data_format = "vec")]
+pub struct InterestAccrued {
+    asset: Symbol,
+    interest: i128,
+    reserve: i128,
+    borrow_index: i128,
+}
+
 #[contract]
 pub struct LendingPool;
 
@@ -111,17 +202,20 @@ impl LendingPool {
         env.storage().instance().set(&DataKey::Admin, &admin);
     }
 
+    /// Register an asset. Re-adding an existing asset updates its
+    /// configuration **without resetting accounting**. Resetting totals on a
+    /// config update would silently erase every supplier's claim.
     pub fn add_asset(env: Env, cfg: AssetConfig) {
         Self::require_admin(&env);
-        // Track the configured asset list so callers (e.g. the lending
-        // controller) can aggregate risk across every asset a user might
-        // owe. Re-adding an asset updates its config without duplicating
-        // the list entry.
-        let mut assets: soroban_sdk::Vec<Symbol> = env
+        Self::validate_asset_config(&cfg);
+        let cfg_key = DataKey::AssetConfig(cfg.asset.clone());
+        let is_new = !env.storage().persistent().has(&cfg_key);
+
+        let mut assets: Vec<Symbol> = env
             .storage()
             .persistent()
             .get(&DataKey::Assets)
-            .unwrap_or(soroban_sdk::Vec::new(&env));
+            .unwrap_or(Vec::new(&env));
         let mut known = false;
         for i in 0u32..assets.len() {
             if assets.get(i).unwrap() == cfg.asset {
@@ -132,27 +226,44 @@ impl LendingPool {
             assets.push_back(cfg.asset.clone());
             env.storage().persistent().set(&DataKey::Assets, &assets);
         }
-        env.storage()
-            .persistent()
-            .set(&DataKey::AssetConfig(cfg.asset.clone()), &cfg);
-        env.storage()
-            .persistent()
-            .set(&DataKey::TotalDeposit(cfg.asset.clone()), &0i128);
-        env.storage()
-            .persistent()
-            .set(&DataKey::TotalBorrow(cfg.asset.clone()), &0i128);
-        env.storage().persistent().set(
-            &DataKey::BorrowIndex(cfg.asset.clone()),
-            &1_000_000_000_000_000_000i128,
-        );
-        // Seed the accrual clock at asset-config time. `accrue_interest`
-        // treats a missing `LastAccrual` as "now" (unwrap_or), so without
-        // this the first accrual would always no-op and interest would
-        // never accrue (L-8 regression test).
-        env.storage().persistent().set(
-            &DataKey::LastAccrual(cfg.asset.clone()),
-            &env.ledger().sequence(),
-        );
+
+        env.storage().persistent().set(&cfg_key, &cfg);
+
+        if is_new {
+            env.storage()
+                .persistent()
+                .set(&DataKey::TotalDeposit(cfg.asset.clone()), &0i128);
+            env.storage()
+                .persistent()
+                .set(&DataKey::TotalBorrow(cfg.asset.clone()), &0i128);
+            env.storage()
+                .persistent()
+                .set(&DataKey::TotalDepositShares(cfg.asset.clone()), &0i128);
+            env.storage()
+                .persistent()
+                .set(&DataKey::Reserve(cfg.asset.clone()), &0i128);
+            env.storage()
+                .persistent()
+                .set(&DataKey::BorrowIndex(cfg.asset.clone()), &INDEX_SCALE);
+            // Seed the accrual clock so the first accrual measures elapsed
+            // ledgers rather than time since genesis.
+            env.storage().persistent().set(
+                &DataKey::LastAccrual(cfg.asset.clone()),
+                &env.ledger().sequence(),
+            );
+        }
+    }
+
+    fn validate_asset_config(cfg: &AssetConfig) {
+        if cfg.kink_bps == 0 || cfg.kink_bps >= 10_000 {
+            panic!("kink_bps out of range");
+        }
+        if cfg.ltv_bps > 10_000 {
+            panic!("ltv_bps out of range");
+        }
+        if cfg.reserve_factor_bps > 10_000 {
+            panic!("reserve_factor_bps out of range");
+        }
     }
 
     // ──────────────────────── SUPPLY / WITHDRAW ────────────────────────
@@ -168,8 +279,9 @@ impl LendingPool {
         is_paused(&env)
     }
 
-    /// Authorize an operator (e.g. the liquidation contract) to call
-    /// gated functions like `repay` on behalf of other users.
+    /// Authorize an operator (e.g. the lending controller or the liquidation
+    /// contract) to call gated functions like `borrow_raw` and
+    /// `repay_on_behalf`.
     pub fn add_operator(env: Env, op: Address) {
         Self::require_admin(&env);
         env.storage()
@@ -177,25 +289,14 @@ impl LendingPool {
             .set(&DataKey::Operator(op), &true);
     }
 
-    pub fn set_skip_token_transfers(env: Env, skip: bool) {
-        let admin: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .expect("admin not set");
-        admin.require_auth();
-        env.storage()
-            .instance()
-            .set(&DataKey::SkipTokenTransfers, &skip);
+    /// Remove an operator. Admin-only.
+    pub fn remove_operator(env: Env, op: Address) {
+        Self::require_admin(&env);
+        env.storage().persistent().remove(&DataKey::Operator(op));
     }
 
-    fn should_skip_token_transfers(env: &Env) -> bool {
-        env.storage()
-            .instance()
-            .get(&DataKey::SkipTokenTransfers)
-            .unwrap_or(false)
-    }
-
+    /// Supply `amount` of `asset`. Transfers the tokens into this contract and
+    /// mints proportional shares. Returns the shares minted.
     pub fn supply(env: Env, user: Address, asset: Symbol, amount: i128) -> i128 {
         user.require_auth();
         require_not_paused(&env);
@@ -204,27 +305,17 @@ impl LendingPool {
         }
         Self::accrue_interest(&env, &asset);
 
-        // Transfer tokens from user to the pool
-        if !Self::should_skip_token_transfers(&env) {
-            let cfg = Self::asset_config(&env, &asset);
-            let token_client = token::Client::new(&env, &cfg.token_address);
-            #[allow(clippy::needless_borrows_for_generic_args)]
-            token_client.transfer(&user, &env.current_contract_address(), &amount);
-        }
+        let cfg = Self::asset_config(&env, &asset);
+        let token_client = token::Client::new(&env, &cfg.token_address);
+        token_client.transfer(&user, env.current_contract_address(), &amount);
 
         let total_d = Self::total_deposit(&env, &asset);
         let total_shares = Self::deposit_shares_total(&env, &asset);
 
-        // Virtual-share math: every deposit mints proportional shares
-        // against a virtual offset that prevents share-price manipulation
-        // by the first depositor.  No special case for first supplier.
         let minted_shares = amount
             .checked_mul(total_shares.checked_add(VIRTUAL_SHARES).expect("overflow"))
             .expect("overflow")
-            / total_d
-                .checked_add(VIRTUAL_DEPOSIT)
-                .expect("overflow")
-                .max(1);
+            / total_d.checked_add(VIRTUAL_DEPOSIT).expect("overflow");
 
         let key = DataKey::DepositShares(user.clone(), asset.clone());
         let cur = env.storage().persistent().get(&key).unwrap_or(0i128);
@@ -240,9 +331,20 @@ impl LendingPool {
             &total_d.checked_add(amount).expect("overflow"),
         );
 
+        Supplied {
+            user,
+            asset,
+            amount,
+            shares: minted_shares,
+        }
+        .publish(&env);
+
         minted_shares
     }
 
+    /// Burn `shares` and transfer the pro-rata redemption value to `user`.
+    /// Reverts if the pool does not hold enough liquid tokens — a supplier can
+    /// never withdraw assets that are currently borrowed out.
     pub fn withdraw(env: Env, user: Address, asset: Symbol, shares: i128) -> i128 {
         user.require_auth();
         require_not_paused(&env);
@@ -252,57 +354,95 @@ impl LendingPool {
         Self::accrue_interest(&env, &asset);
 
         let key = DataKey::DepositShares(user.clone(), asset.clone());
-        let cur = env.storage().persistent().get(&key).unwrap_or(0i128);
+        let cur: i128 = env.storage().persistent().get(&key).unwrap_or(0i128);
         if cur < shares {
             panic!("insufficient shares");
         }
 
         let total_d = Self::total_deposit(&env, &asset);
         let total_shares = Self::deposit_shares_total(&env, &asset);
-        // Virtual-share math for redemption.
         let amount = shares
             .checked_mul(total_d.checked_add(VIRTUAL_DEPOSIT).expect("overflow"))
             .expect("overflow")
-            / total_shares
-                .checked_add(VIRTUAL_SHARES)
-                .expect("overflow")
-                .max(1);
+            / total_shares.checked_add(VIRTUAL_SHARES).expect("overflow");
 
-        // Transfer tokens from pool to user
-        if !Self::should_skip_token_transfers(&env) {
-            let cfg = Self::asset_config(&env, &asset);
-            let token_client = token::Client::new(&env, &cfg.token_address);
-            #[allow(clippy::needless_borrows_for_generic_args)]
-            token_client.transfer(&env.current_contract_address(), &user, &amount);
+        let cfg = Self::asset_config(&env, &asset);
+        let token_client = token::Client::new(&env, &cfg.token_address);
+        let cash = token_client.balance(&env.current_contract_address());
+        if cash < amount {
+            panic!("insufficient liquidity");
         }
+        token_client.transfer(&env.current_contract_address(), &user, &amount);
 
-        env.storage().persistent().set(&key, &(cur - shares));
         env.storage()
             .persistent()
-            .set(&DataKey::TotalDeposit(asset.clone()), &(total_d - amount));
+            .set(&key, &cur.checked_sub(shares).expect("overflow"));
+        env.storage().persistent().set(
+            &DataKey::TotalDepositShares(asset.clone()),
+            &total_shares.checked_sub(shares).expect("overflow"),
+        );
+        env.storage().persistent().set(
+            &DataKey::TotalDeposit(asset.clone()),
+            &total_d.checked_sub(amount).expect("overflow"),
+        );
+
+        Withdrawn {
+            user,
+            asset,
+            amount,
+            shares,
+        }
+        .publish(&env);
+
         amount
     }
 
-    // ──────────────────── COLLATERAL DEPOSITS ────────────────────
+    /// Admin-only: move accumulated protocol reserves out of the pool.
+    pub fn withdraw_reserve(env: Env, asset: Symbol, to: Address, amount: i128) {
+        Self::require_admin(&env);
+        if amount <= 0 {
+            panic!("amount must be positive");
+        }
+        let reserve = Self::reserve(&env, &asset);
+        if reserve < amount {
+            panic!("insufficient reserves");
+        }
+        let cfg = Self::asset_config(&env, &asset);
+        let token_client = token::Client::new(&env, &cfg.token_address);
+        let cash = token_client.balance(&env.current_contract_address());
+        if cash < amount {
+            panic!("insufficient liquidity");
+        }
+        token_client.transfer(&env.current_contract_address(), &to, &amount);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Reserve(asset.clone()), &(reserve - amount));
+        ReserveWithdrawn { asset, to, amount }.publish(&env);
+    }
 
-    /// Deposit collateral into the vault for the given asset.
-    /// The caller must have already approved the vault to spend their tokens.
+    // ──────────────────── COLLATERAL (VAULT-BACKED) ────────────────────
+
+    /// Deposit `amount` of `asset` as collateral. The tokens are transferred
+    /// into the collateral vault; the pool stores no duplicate balance.
+    /// This contract must be registered as a vault operator.
     pub fn supply_collateral(env: Env, user: Address, asset: Symbol, amount: i128) {
         user.require_auth();
         require_not_paused(&env);
         if amount <= 0 {
             panic!("amount must be positive");
         }
-        let _cfg = Self::asset_config(&env, &asset);
-        // Cross-call the collateral vault to lock the user's tokens.
-        // In production this would invoke the vault contract via
-        // `env.invoke_contract`; for the scaffold we track it locally.
-        let key = DataKey::DepositShares(user.clone(), asset.clone());
-        let cur = env.storage().persistent().get(&key).unwrap_or(0i128);
-        env.storage()
-            .persistent()
-            .set(&key, &cur.checked_add(amount).expect("overflow"));
-        // Emit event for off-chain indexers
+        let cfg = Self::asset_config(&env, &asset);
+        let pool = env.current_contract_address();
+        let fn_deposit = Symbol::new(&env, "deposit");
+        let args: Vec<Val> = soroban_sdk::vec![
+            &env,
+            pool.into_val(&env),
+            user.clone().into_val(&env),
+            asset.clone().into_val(&env),
+            amount.into_val(&env),
+        ];
+        let _: () = env.invoke_contract(&cfg.collateral_vault, &fn_deposit, args);
+
         CollateralDeposited {
             user,
             asset,
@@ -311,48 +451,75 @@ impl LendingPool {
         .publish(&env);
     }
 
-    /// Withdraw collateral (only if health factor remains safe).
+    /// Withdraw collateral. Enforces that the remaining collateral still
+    /// covers this asset's debt at the configured LTV.
     pub fn withdraw_collateral(env: Env, user: Address, asset: Symbol, amount: i128) -> i128 {
         user.require_auth();
         require_not_paused(&env);
         if amount <= 0 {
             panic!("amount must be positive");
         }
-        let key = DataKey::DepositShares(user.clone(), asset.clone());
-        let cur = env.storage().persistent().get(&key).unwrap_or(0i128);
-        if cur < amount {
+        let cfg = Self::asset_config(&env, &asset);
+
+        let existing = Self::vault_position(&env, &cfg.collateral_vault, &user, &asset);
+        if existing < amount {
             panic!("insufficient collateral");
         }
-        // In production: check health factor after withdrawal
-        let new_amount = cur - amount;
-        env.storage().persistent().set(&key, &new_amount);
+        let remaining = existing.checked_sub(amount).expect("overflow");
+
+        let debt = Self::debt_of(env.clone(), user.clone(), asset.clone());
+        if debt > 0 {
+            let remaining_value = Self::oracle_value(&env, &cfg.oracle, &asset, remaining);
+            let debt_value = Self::oracle_value(&env, &cfg.oracle, &asset, debt);
+            if debt_value.checked_mul(BPS_DENOM).expect("overflow")
+                > remaining_value
+                    .checked_mul(cfg.ltv_bps as i128)
+                    .expect("overflow")
+            {
+                panic!("health factor too low");
+            }
+        }
+
+        let pool = env.current_contract_address();
+        let fn_withdraw = Symbol::new(&env, "withdraw");
+        let args: Vec<Val> = soroban_sdk::vec![
+            &env,
+            pool.into_val(&env),
+            user.clone().into_val(&env),
+            asset.clone().into_val(&env),
+            amount.into_val(&env),
+        ];
+        let _: () = env.invoke_contract(&cfg.collateral_vault, &fn_withdraw, args);
+
         CollateralWithdrawn {
             user,
             asset,
             amount,
         }
         .publish(&env);
+
         amount
     }
 
-    /// Query the collateral balance for a user and asset.
+    /// Collateral balance held by the vault for `user`.
     pub fn collateral_of(env: Env, user: Address, asset: Symbol) -> i128 {
-        env.storage()
-            .persistent()
-            .get(&DataKey::DepositShares(user, asset))
-            .unwrap_or(0)
+        let cfg = Self::asset_config(&env, &asset);
+        Self::vault_position(&env, &cfg.collateral_vault, &user, &asset)
     }
 
     // ──────────────────────── BORROW / REPAY ────────────────────────
 
+    /// Borrow `amount` of `asset` against vault collateral. The single-asset
+    /// LTV check uses oracle prices; the controller performs the multi-asset
+    /// check and uses `borrow_raw`.
     pub fn borrow(env: Env, user: Address, asset: Symbol, amount: i128) {
         user.require_auth();
         Self::borrow_internal(&env, &user, &asset, amount, true)
     }
 
-    /// Record a borrow without the single-asset health-factor check.
-    /// Caller must be a registered operator (e.g. the lending controller,
-    /// which performs its own oracle-based multi-asset LTV enforcement).
+    /// Record a borrow without the single-asset LTV check. Caller must be a
+    /// registered operator (the lending controller, which enforces multi-asset
+    /// oracle-based LTV).
     pub fn borrow_raw(env: Env, operator: Address, user: Address, asset: Symbol, amount: i128) {
         operator.require_auth();
         Self::require_operator(&env, &operator);
@@ -366,7 +533,7 @@ impl LendingPool {
     }
 
     /// Repay a borrower's debt on their behalf. Caller must be a registered
-    /// operator (e.g. the liquidation contract). The `payer` provides the tokens.
+    /// operator (e.g. the liquidation contract). The `payer` provides tokens.
     pub fn repay_on_behalf(
         env: Env,
         op: Address,
@@ -396,11 +563,18 @@ impl LendingPool {
             .unwrap_or(0)
     }
 
+    pub fn reserve(env: &Env, asset: &Symbol) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Reserve(asset.clone()))
+            .unwrap_or(0)
+    }
+
     pub fn borrow_index(env: &Env, asset: &Symbol) -> i128 {
         env.storage()
             .persistent()
             .get(&DataKey::BorrowIndex(asset.clone()))
-            .unwrap_or(1_000_000_000_000_000_000i128)
+            .unwrap_or(INDEX_SCALE)
     }
 
     pub fn deposit_shares_of(env: Env, user: Address, asset: Symbol) -> i128 {
@@ -410,6 +584,17 @@ impl LendingPool {
             .unwrap_or(0)
     }
 
+    pub fn total_deposit_shares(env: Env, asset: Symbol) -> i128 {
+        Self::deposit_shares_total(&env, &asset)
+    }
+
+    /// Token balance currently held by the pool. This is the liquidity that
+    /// `withdraw` / `withdraw_reserve` can pay out.
+    pub fn cash(env: Env, asset: Symbol) -> i128 {
+        let cfg = Self::asset_config(&env, &asset);
+        token::Client::new(&env, &cfg.token_address).balance(&env.current_contract_address())
+    }
+
     pub fn debt_of(env: Env, user: Address, asset: Symbol) -> i128 {
         let snap: BorrowerSnapshot = env
             .storage()
@@ -417,100 +602,153 @@ impl LendingPool {
             .get(&DataKey::Borrower(user, asset.clone()))
             .unwrap_or(BorrowerSnapshot {
                 principal: 0,
-                index: 1_000_000_000_000_000_000i128,
+                index: INDEX_SCALE,
             });
-        let idx = Self::borrow_index(&env, &asset);
-        if snap.principal == 0 {
+        if snap.principal <= 0 {
             return 0;
         }
+        let idx = Self::borrow_index(&env, &asset);
         snap.principal.checked_mul(idx).expect("overflow") / snap.index.max(1)
     }
 
-    /// Compute the health factor for a user.
-    /// HF = total_collateral_value / total_borrow_value (scaled 1e18).
-    /// Returns 0 if the user has no borrows.
+    /// Health factor at 100% of fair value: `collateral_value / debt_value`
+    /// scaled by 1e18. Returns 0 when the user has no debt. The borrow gate
+    /// uses the stricter LTV-weighted ratio; this view is intended for the
+    /// dashboard and liquidation ranking.
     pub fn health_factor(env: Env, user: Address, asset: Symbol) -> i128 {
         let debt = Self::debt_of(env.clone(), user.clone(), asset.clone());
         if debt == 0 {
             return 0;
         }
-        let collateral = Self::collateral_of(env, user, asset);
+        let cfg = Self::asset_config(&env, &asset);
+        let collateral = Self::vault_position(&env, &cfg.collateral_vault, &user, &asset);
         if collateral == 0 {
             return 0;
         }
-        collateral
-            .checked_mul(1_000_000_000_000_000_000i128)
-            .expect("overflow")
-            / debt
+        let collateral_value = Self::oracle_value(&env, &cfg.oracle, &asset, collateral);
+        let debt_value = Self::oracle_value(&env, &cfg.oracle, &asset, debt);
+        if debt_value == 0 {
+            return 0;
+        }
+        collateral_value.checked_mul(INDEX_SCALE).expect("overflow") / debt_value
     }
 
-    /// Returns every asset configured via `add_asset`, in configuration
-    /// order. Used by the controller to value a user's debt across all
-    /// assets (multi-asset risk aggregation) rather than assuming a single
-    /// debt asset.
-    pub fn assets(env: Env) -> soroban_sdk::Vec<Symbol> {
+    /// Value the borrower's collateral and debt across every configured asset.
+    /// Weighted collateral applies each asset's vault liquidation threshold.
+    pub fn position_value(env: Env, user: Address) -> PositionValue {
+        let assets = Self::assets(env.clone());
+        let mut collateral_value = 0i128;
+        let mut weighted = 0i128;
+        let mut debt_value = 0i128;
+        for i in 0u32..assets.len() {
+            let asset = assets.get(i).unwrap();
+            let cfg: AssetConfig = env
+                .storage()
+                .persistent()
+                .get(&DataKey::AssetConfig(asset.clone()))
+                .expect("asset not configured");
+            let coll = Self::vault_position(&env, &cfg.collateral_vault, &user, &asset);
+            if coll > 0 {
+                let value = Self::oracle_value(&env, &cfg.oracle, &asset, coll);
+                let threshold = Self::vault_liq_threshold(&env, &cfg.collateral_vault, &asset);
+                collateral_value = collateral_value.checked_add(value).expect("overflow");
+                weighted = weighted
+                    .checked_add(
+                        value.checked_mul(threshold as i128).expect("overflow") / BPS_DENOM,
+                    )
+                    .expect("overflow");
+            }
+            let debt = Self::debt_of(env.clone(), user.clone(), asset.clone());
+            if debt > 0 {
+                let value = Self::oracle_value(&env, &cfg.oracle, &asset, debt);
+                debt_value = debt_value.checked_add(value).expect("overflow");
+            }
+        }
+        PositionValue {
+            collateral_value,
+            weighted_collateral_value: weighted,
+            debt_value,
+        }
+    }
+
+    /// Weighted collateral value across every configured asset (each asset's
+    /// value multiplied by its vault liquidation threshold). Used by the
+    /// liquidation engine as the numerator of the aggregate health check.
+    pub fn weighted_collateral_value(env: Env, user: Address) -> i128 {
+        Self::position_value(env, user).weighted_collateral_value
+    }
+
+    /// Total debt value across every configured asset.
+    pub fn debt_value(env: Env, user: Address) -> i128 {
+        Self::position_value(env, user).debt_value
+    }
+
+    /// Returns every configured asset, in configuration order.
+    pub fn assets(env: Env) -> Vec<Symbol> {
         env.storage()
             .persistent()
             .get(&DataKey::Assets)
-            .unwrap_or(soroban_sdk::Vec::new(&env))
+            .unwrap_or(Vec::new(&env))
     }
 
-    /// Returns the configured max LTV (basis points) for `asset` when used
-    /// as collateral, from the asset's `AssetConfig`. Cross-contract
-    /// callable by the lending controller, which enforces per-asset LTV on
-    /// borrows (`effective = min(asset_ltv_bps, MAX_LTV_BPS)`).
+    /// Configured max LTV (bps) for `asset` when used as collateral.
     pub fn ltv_bps(env: Env, asset: Symbol) -> u32 {
         Self::asset_config(&env, &asset).ltv_bps
     }
 
-    /// Returns the current borrow APY for `asset` in basis points.
+    /// Current borrow APY for `asset` in basis points.
     pub fn borrow_apy_bps(env: Env, asset: Symbol) -> u32 {
         let cfg = Self::asset_config(&env, &asset);
         let total_d = Self::total_deposit(&env, &asset);
         let total_b = Self::total_borrow(&env, &asset);
-        let u = if total_d == 0 {
-            0
+        let u = if total_d <= 0 {
+            0u64
         } else {
-            (total_b as u64).min(total_d as u64) * 10_000 / total_d as u64
+            (total_b.max(0) as u64).min(total_d as u64) * 10_000 / total_d as u64
         };
         let u = u as u32;
         if u <= cfg.kink_bps {
-            cfg.base_rate_bps + (cfg.slope1_bps * u / cfg.kink_bps.max(1))
+            cfg.base_rate_bps + cfg.slope1_bps.saturating_mul(u) / cfg.kink_bps.max(1)
         } else {
             cfg.base_rate_bps
                 + cfg.slope1_bps
-                + cfg.slope2_bps * (u - cfg.kink_bps) / (10_000 - cfg.kink_bps).max(1)
+                + cfg.slope2_bps.saturating_mul(u - cfg.kink_bps) / (10_000 - cfg.kink_bps).max(1)
         }
     }
 
     // ──────────────────────── INTERNAL ────────────────────────
 
-    /// Shared borrow logic. When `check_hf` is true, the single-asset
-    /// health-factor check is enforced. Operators use `borrow_raw` with
-    /// `check_hf = false` after performing their own multi-asset LTV check.
-    fn borrow_internal(env: &Env, user: &Address, asset: &Symbol, amount: i128, check_hf: bool) {
+    fn borrow_internal(env: &Env, user: &Address, asset: &Symbol, amount: i128, check_ltv: bool) {
         require_not_paused(env);
         if amount <= 0 {
             panic!("amount must be positive");
         }
         Self::accrue_interest(env, asset);
 
-        if check_hf {
-            let collateral_value = Self::collateral_of(env.clone(), user.clone(), asset.clone());
-            let existing_debt = Self::debt_of(env.clone(), user.clone(), asset.clone());
-            let total_debt = existing_debt.checked_add(amount).expect("overflow");
-            if total_debt > 0 && collateral_value < total_debt {
-                panic!("health factor too low: collateral must exceed debt");
+        let cfg = Self::asset_config(env, asset);
+        let token_client = token::Client::new(env, &cfg.token_address);
+        let cash = token_client.balance(&env.current_contract_address());
+        if cash < amount {
+            panic!("insufficient liquidity");
+        }
+
+        if check_ltv {
+            let collateral = Self::vault_position(env, &cfg.collateral_vault, user, asset);
+            let total_debt = Self::debt_of(env.clone(), user.clone(), asset.clone())
+                .checked_add(amount)
+                .expect("overflow");
+            let collateral_value = Self::oracle_value(env, &cfg.oracle, asset, collateral);
+            let debt_value = Self::oracle_value(env, &cfg.oracle, asset, total_debt);
+            if debt_value.checked_mul(BPS_DENOM).expect("overflow")
+                > collateral_value
+                    .checked_mul(cfg.ltv_bps as i128)
+                    .expect("overflow")
+            {
+                panic!("health factor too low");
             }
         }
 
-        // Transfer borrowed tokens from pool to user
-        if !Self::should_skip_token_transfers(env) {
-            let cfg = Self::asset_config(env, asset);
-            let token_client = token::Client::new(env, &cfg.token_address);
-            #[allow(clippy::needless_borrows_for_generic_args)]
-            token_client.transfer(&env.current_contract_address(), user, &amount);
-        }
+        token_client.transfer(&env.current_contract_address(), user, &amount);
 
         let key = DataKey::Borrower(user.clone(), asset.clone());
         let idx = Self::borrow_index(env, asset);
@@ -522,7 +760,15 @@ impl LendingPool {
                     principal: 0,
                     index: idx,
                 });
-        let new_principal = snap.principal.checked_add(amount).expect("overflow");
+        // Rebase the existing principal onto the current index before adding
+        // the new draw. Keeping the old principal at a stale index would
+        // under-count the outstanding debt.
+        let existing = if snap.principal == 0 {
+            0
+        } else {
+            snap.principal.checked_mul(idx).expect("overflow") / snap.index.max(1)
+        };
+        let new_principal = existing.checked_add(amount).expect("overflow");
         env.storage().persistent().set(
             &key,
             &BorrowerSnapshot {
@@ -536,6 +782,13 @@ impl LendingPool {
             &DataKey::TotalBorrow(asset.clone()),
             &total_b.checked_add(amount).expect("overflow"),
         );
+
+        Borrowed {
+            user: user.clone(),
+            asset: asset.clone(),
+            amount,
+        }
+        .publish(env);
     }
 
     fn repay_internal(
@@ -559,82 +812,123 @@ impl LendingPool {
                 .get(&key)
                 .unwrap_or(BorrowerSnapshot {
                     principal: 0,
-                    index: 1_000_000_000_000_000_000i128,
+                    index: INDEX_SCALE,
                 });
         let total_owed = if snap.principal == 0 {
             0
         } else {
             snap.principal.checked_mul(idx).expect("overflow") / snap.index.max(1)
         };
-        let repaid = if amount >= total_owed {
-            total_owed
-        } else {
-            amount
-        };
+        let repaid = amount.min(total_owed);
 
-        // Transfer repayment tokens from payer to pool
-        if repaid > 0 && !Self::should_skip_token_transfers(env) {
+        if repaid > 0 {
             let cfg = Self::asset_config(env, asset);
             let token_client = token::Client::new(env, &cfg.token_address);
-            #[allow(clippy::needless_borrows_for_generic_args)]
-            token_client.transfer(payer, &env.current_contract_address(), &repaid);
+            token_client.transfer(payer, env.current_contract_address(), &repaid);
         }
 
-        let new_principal = total_owed - repaid;
-
+        let remaining = total_owed.checked_sub(repaid).expect("overflow");
         env.storage().persistent().set(
             &key,
             &BorrowerSnapshot {
-                principal: new_principal,
+                principal: remaining,
                 index: idx,
             },
         );
 
         let total_b = Self::total_borrow(env, asset);
-        env.storage()
-            .persistent()
-            .set(&DataKey::TotalBorrow(asset.clone()), &(total_b - repaid));
+        env.storage().persistent().set(
+            &DataKey::TotalBorrow(asset.clone()),
+            &total_b
+                .checked_sub(repaid)
+                .expect("borrow accounting underflow"),
+        );
+
+        Repaid {
+            payer: payer.clone(),
+            borrower: borrower.clone(),
+            asset: asset.clone(),
+            amount: repaid,
+        }
+        .publish(env);
+
         repaid
     }
 
     fn accrue_interest(env: &Env, asset: &Symbol) {
-        let total_b = Self::total_borrow(env, asset);
-        if total_b == 0 {
-            return;
-        }
-        // Time-based accrual: difference in ledger sequence since last accrual.
-        // `env.ledger().sequence()` returns `u32`; keep the stored `LastAccrual`
-        // and the local `now`/`last`/`blocks` arithmetic in `u32` to match.
+        let now = env.ledger().sequence();
         let last: u32 = env
             .storage()
             .persistent()
             .get(&DataKey::LastAccrual(asset.clone()))
-            .unwrap_or(env.ledger().sequence());
-        let now = env.ledger().sequence();
+            .unwrap_or(now);
         if now <= last {
             return;
         }
+        let total_b = Self::total_borrow(env, asset);
+        if total_b <= 0 {
+            env.storage()
+                .persistent()
+                .set(&DataKey::LastAccrual(asset.clone()), &now);
+            return;
+        }
+
         let blocks = (now - last) as i128;
         let apy = Self::borrow_apy_bps(env.clone(), asset.clone()) as i128;
-        // SECONDS_PER_YEAR = 31_536_000, LEDGER_TIME_SECS = 5
-        // per-block rate = apy_bps / 10_000 / SECONDS_PER_YEAR * LEDGER_TIME_SECS
-        // = apy_bps * LEDGER_TIME_SECS / (10_000 * SECONDS_PER_YEAR)
-        let per_block_numer = apy * 5i128; // LEDGER_TIME_SECS
-        let per_block_denom = 10_000i128 * 31_536_000i128; // 10_000 * SECONDS_PER_YEAR
-                                                           // Use 1e18-scaled index: delta = blocks * per_block_numer * 1e18 / per_block_denom
+        let denom = BPS_DENOM.checked_mul(YEAR_SECS).expect("overflow");
+        let delta_index = blocks
+            .checked_mul(apy)
+            .expect("overflow")
+            .checked_mul(LEDGER_SECS)
+            .expect("overflow")
+            .checked_mul(INDEX_SCALE)
+            .expect("overflow")
+            / denom;
+
         let idx = Self::borrow_index(env, asset);
-        let delta = blocks
-            .checked_mul(per_block_numer)
+        if delta_index == 0 {
+            env.storage()
+                .persistent()
+                .set(&DataKey::LastAccrual(asset.clone()), &now);
+            return;
+        }
+
+        let interest = total_b.checked_mul(delta_index).expect("overflow") / idx.max(1);
+        let cfg = Self::asset_config(env, asset);
+        let reserve = interest
+            .checked_mul(cfg.reserve_factor_bps as i128)
             .expect("overflow")
-            .checked_mul(1_000_000_000_000_000_000i128)
-            .expect("overflow")
-            / per_block_denom;
+            / BPS_DENOM;
+        let supplier_interest = interest - reserve;
+
         env.storage()
             .persistent()
-            .set(&DataKey::BorrowIndex(asset.clone()), &(idx + delta));
+            .set(&DataKey::BorrowIndex(asset.clone()), &(idx + delta_index));
+        env.storage().persistent().set(
+            &DataKey::TotalBorrow(asset.clone()),
+            &total_b.checked_add(interest).expect("overflow"),
+        );
+        let total_d = Self::total_deposit(env, asset);
+        env.storage().persistent().set(
+            &DataKey::TotalDeposit(asset.clone()),
+            &total_d.checked_add(supplier_interest).expect("overflow"),
+        );
+        let reserve_total = Self::reserve(env, asset);
+        env.storage().persistent().set(
+            &DataKey::Reserve(asset.clone()),
+            &reserve_total.checked_add(reserve).expect("overflow"),
+        );
         env.storage()
             .persistent()
             .set(&DataKey::LastAccrual(asset.clone()), &now);
+
+        InterestAccrued {
+            asset: asset.clone(),
+            interest,
+            reserve,
+            borrow_index: idx + delta_index,
+        }
+        .publish(env);
     }
 
     fn asset_config(env: &Env, asset: &Symbol) -> AssetConfig {
@@ -642,6 +936,26 @@ impl LendingPool {
             .persistent()
             .get(&DataKey::AssetConfig(asset.clone()))
             .expect("asset not configured")
+    }
+
+    fn vault_position(env: &Env, vault: &Address, user: &Address, asset: &Symbol) -> i128 {
+        let fn_name = Symbol::new(env, "position");
+        let args: Vec<Val> =
+            soroban_sdk::vec![env, user.clone().into_val(env), asset.clone().into_val(env),];
+        env.invoke_contract(vault, &fn_name, args)
+    }
+
+    fn vault_liq_threshold(env: &Env, vault: &Address, asset: &Symbol) -> u32 {
+        let fn_name = Symbol::new(env, "liq_threshold_bps");
+        let args: Vec<Val> = soroban_sdk::vec![env, asset.clone().into_val(env)];
+        env.invoke_contract(vault, &fn_name, args)
+    }
+
+    fn oracle_value(env: &Env, oracle: &Address, asset: &Symbol, amount: i128) -> i128 {
+        let fn_name = Symbol::new(env, "value_of");
+        let args: Vec<Val> =
+            soroban_sdk::vec![env, asset.clone().into_val(env), amount.into_val(env),];
+        env.invoke_contract(oracle, &fn_name, args)
     }
 
     fn require_admin(env: &Env) {
@@ -665,8 +979,6 @@ impl LendingPool {
     }
 
     fn deposit_shares_total(env: &Env, asset: &Symbol) -> i128 {
-        // Tracked separately from total_deposit so the share price can be
-        // computed even when there are outstanding borrows (utilization < 100%).
         env.storage()
             .persistent()
             .get(&DataKey::TotalDepositShares(asset.clone()))
@@ -676,28 +988,67 @@ impl LendingPool {
 
 #[cfg(test)]
 mod tests {
-    #![allow(non_snake_case)] // invariant tests are named after doc IDs
+    #![allow(non_snake_case)]
     use super::*;
-    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
+    use soroban_sdk::token;
 
-    #[test]
-    fn test_supply_mints_shares() {
+    struct Fixture<'a> {
+        env: Env,
+        pool: LendingPoolClient<'a>,
+        pool_id: Address,
+        vault: collateral_vault::CollateralVaultClient<'a>,
+        vault_id: Address,
+        oracle_id: Address,
+        token: token::Client<'a>,
+        sac: token::StellarAssetClient<'a>,
+        token_addr: Address,
+        admin: Address,
+        asset: Symbol,
+    }
+
+    fn fixture() -> Fixture<'static> {
         let env = Env::default();
         env.mock_all_auths();
         env.mock_all_auths_allowing_non_root_auth();
         let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
 
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
+        let token_admin = Address::generate(&env);
+        let sac_contract = env.register_stellar_asset_contract_v2(token_admin.clone());
+        let token_addr = sac_contract.address();
+        let token = token::Client::new(&env, &token_addr);
+        let sac = token::StellarAssetClient::new(&env, &token_addr);
+
+        let pool_id = env.register(LendingPool {}, ());
+        let pool = LendingPoolClient::new(&env, &pool_id);
+        let vault_id = env.register(collateral_vault::CollateralVault {}, ());
+        let vault = collateral_vault::CollateralVaultClient::new(&env, &vault_id);
+        let oracle_id = env.register(oracle::Oracle {}, ());
+        let oracle = oracle::OracleClient::new(&env, &oracle_id);
+
         pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
+        pool.add_operator(&admin);
+        vault.initialize(&admin);
+        vault.add_operator(&pool_id);
+        oracle.initialize(&admin);
+
+        let asset = Symbol::new(&env, "XLM");
+        vault.set_token_address(&asset, &token_addr);
+
+        let pub1 = Address::generate(&env);
+        let pub2 = Address::generate(&env);
+        oracle.add_publisher(&pub1);
+        oracle.add_publisher(&pub2);
+        oracle.set_asset_config(&asset, &300u64, &2u32);
+        oracle.set_price(&pub1, &asset, &10_000_000i128);
+        oracle.set_price(&pub2, &asset, &10_000_000i128);
+
         pool.add_asset(&AssetConfig {
             asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
+            collateral_vault: vault_id.clone(),
+            oracle: oracle_id.clone(),
             ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
+            token_address: token_addr.clone(),
             base_rate_bps: 0,
             slope1_bps: 500,
             slope2_bps: 5_000,
@@ -705,854 +1056,293 @@ mod tests {
             reserve_factor_bps: 1_000,
             ltv_bps: 7_500,
         });
-        let s = pool.supply(&user, &asset, &1_000_000);
-        assert_eq!(s, 1_000_000);
-        assert_eq!(pool.deposit_shares_of(&user, &asset), 1_000_000);
+
+        Fixture {
+            env,
+            pool,
+            pool_id,
+            vault,
+            vault_id,
+            oracle_id,
+            token,
+            sac,
+            token_addr,
+            admin,
+            asset,
+        }
+    }
+
+    fn fund(f: &Fixture, who: &Address, amount: i128) {
+        f.sac.mint(who, &amount);
+    }
+
+    // ──────────────────────── CUSTODY ────────────────────────
+
+    #[test]
+    fn custody_supply_moves_tokens_and_mints_shares() {
+        let f = fixture();
+        let user = Address::generate(&f.env);
+        fund(&f, &user, 10_000_000);
+
+        let shares = f.pool.supply(&user, &f.asset, &1_000_000);
+        assert_eq!(shares, 1_000_000);
+        assert_eq!(f.token.balance(&user), 9_000_000);
+        assert_eq!(f.token.balance(&f.pool_id), 1_000_000);
+        assert_eq!(f.pool.total_deposit(&f.asset), 1_000_000);
+        assert_eq!(f.pool.deposit_shares_of(&user, &f.asset), 1_000_000);
     }
 
     #[test]
-    fn test_borrow_then_repay() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
+    fn custody_withdraw_moves_tokens_and_burns_shares() {
+        let f = fixture();
+        let user = Address::generate(&f.env);
+        fund(&f, &user, 1_000_000);
+        let shares = f.pool.supply(&user, &f.asset, &1_000_000);
 
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        pool.supply(&user, &asset, &1_000_000);
-        pool.borrow(&user, &asset, &250_000);
-        let d = pool.debt_of(&user, &asset);
-        assert!(d >= 250_000);
-        let repaid = pool.repay(&user, &asset, &300_000);
-        assert_eq!(repaid, d);
-        assert_eq!(pool.debt_of(&user, &asset), 0);
+        let out = f.pool.withdraw(&user, &f.asset, &shares);
+        assert_eq!(out, 1_000_000);
+        assert_eq!(f.token.balance(&user), 1_000_000);
+        assert_eq!(f.token.balance(&f.pool_id), 0);
+        assert_eq!(f.pool.deposit_shares_of(&user, &f.asset), 0);
+        assert_eq!(f.pool.total_deposit(&f.asset), 0);
+        assert_eq!(f.pool.total_deposit_shares(&f.asset), 0);
     }
 
-    // ──────────────────────── INVARIANT TESTS (L-1 … L-9) ────────────────────────
-    // These tests assert the invariants listed in `docs/invariants.md` § 4.
-    // They double as documentation: each test name starts with `invariant_L*_`.
-    //
-    // UNVERIFIED: `cargo test` is blocked by a `soroban-sdk 21.x` dep-tree
-    // split. See `../../BUILD_ENV_NOTES.md`. Tests are static-reviewed as
-    // well-formed against the existing test patterns in this module.
-
-    /// **L-1:** `Σ borrows <= Σ deposits` for every market.
     #[test]
-    fn invariant_L1_borrows_le_deposits() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        pool.supply(&user, &asset, &1_000_000);
-        // Borrow less than the deposit
-        pool.borrow(&user, &asset, &500_000);
-        let d = pool.total_deposit(&asset);
-        let b = pool.total_borrow(&asset);
+    fn custody_borrow_and_repay_move_tokens() {
+        let f = fixture();
+        let lp = Address::generate(&f.env);
+        let user = Address::generate(&f.env);
+        fund(&f, &lp, 1_000_000);
+        f.pool.supply(&lp, &f.asset, &1_000_000);
+
+        f.pool.borrow_raw(&f.admin, &user, &f.asset, &400_000);
+        assert_eq!(f.token.balance(&user), 400_000);
+        assert_eq!(f.token.balance(&f.pool_id), 600_000);
+        assert_eq!(f.pool.total_borrow(&f.asset), 400_000);
+
+        let repaid = f.pool.repay(&user, &f.asset, &1_000_000);
+        assert_eq!(repaid, 400_000);
+        assert_eq!(f.token.balance(&user), 0);
+        assert_eq!(f.token.balance(&f.pool_id), 1_000_000);
+        assert_eq!(f.pool.total_borrow(&f.asset), 0);
+        assert_eq!(f.pool.debt_of(&user, &f.asset), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "insufficient shares")]
+    fn custody_withdraw_rejects_more_than_owned() {
+        let f = fixture();
+        let user = Address::generate(&f.env);
+        fund(&f, &user, 100);
+        f.pool.supply(&user, &f.asset, &100);
+        f.pool.withdraw(&user, &f.asset, &101);
+    }
+
+    #[test]
+    #[should_panic(expected = "insufficient liquidity")]
+    fn custody_prevents_withdrawing_borrowed_funds() {
+        let f = fixture();
+        let lp = Address::generate(&f.env);
+        let borrower = Address::generate(&f.env);
+        fund(&f, &lp, 1_000);
+        let shares = f.pool.supply(&lp, &f.asset, &1_000);
+        f.pool.borrow_raw(&f.admin, &borrower, &f.asset, &1_000);
+        // The supplier's claim is still 1,000 but all cash is lent out.
+        f.pool.withdraw(&lp, &f.asset, &shares);
+    }
+
+    #[test]
+    fn custody_collateral_is_held_by_vault() {
+        let f = fixture();
+        let user = Address::generate(&f.env);
+        fund(&f, &user, 5_000);
+
+        f.pool.supply_collateral(&user, &f.asset, &5_000);
+        assert_eq!(f.token.balance(&user), 0);
+        assert_eq!(f.token.balance(&f.vault_id), 5_000);
+        assert_eq!(f.vault.position(&user, &f.asset), 5_000);
+        assert_eq!(f.pool.collateral_of(&user, &f.asset), 5_000);
+        // Collateral must not mint withdrawable supply shares.
+        assert_eq!(f.pool.deposit_shares_of(&user, &f.asset), 0);
+
+        f.pool.withdraw_collateral(&user, &f.asset, &2_000);
+        assert_eq!(f.token.balance(&user), 2_000);
+        assert_eq!(f.vault.position(&user, &f.asset), 3_000);
+    }
+
+    // ──────────────────────── ACCOUNTING ────────────────────────
+
+    #[test]
+    fn accounting_interest_accrues_to_borrowers_and_suppliers() {
+        let f = fixture();
+        let lp = Address::generate(&f.env);
+        let borrower = Address::generate(&f.env);
+        fund(&f, &lp, 1_000_000);
+        let shares = f.pool.supply(&lp, &f.asset, &1_000_000);
+        f.pool.borrow_raw(&f.admin, &borrower, &f.asset, &500_000);
+
+        let idx0 = f.pool.borrow_index(&f.asset);
+        let debt0 = f.pool.debt_of(&borrower, &f.asset);
+        let total_b0 = f.pool.total_borrow(&f.asset);
+        let total_d0 = f.pool.total_deposit(&f.asset);
+
+        f.env
+            .ledger()
+            .set_sequence_number(f.env.ledger().sequence() + 100_000);
+        // Trigger accrual with a tiny deposit from a third party.
+        let third = Address::generate(&f.env);
+        fund(&f, &third, 1);
+        f.pool.supply(&third, &f.asset, &1);
+
+        assert!(f.pool.borrow_index(&f.asset) > idx0);
+        assert!(f.pool.debt_of(&borrower, &f.asset) > debt0);
+        assert!(f.pool.total_borrow(&f.asset) > total_b0);
+        assert!(f.pool.total_deposit(&f.asset) > total_d0);
+        assert!(f.pool.reserve(&f.asset) > 0);
+
+        // Repay the borrower's full debt and confirm no underflow, then the
+        // supplier redeems principal plus net interest.
+        let owed = f.pool.debt_of(&borrower, &f.asset);
+        fund(&f, &borrower, owed);
+        f.pool.repay(&borrower, &f.asset, &owed);
+        assert_eq!(f.pool.debt_of(&borrower, &f.asset), 0);
+
+        // Redeem the supplier's shares (third party still holds its share).
+        let redeemed = f.pool.withdraw(&lp, &f.asset, &shares);
         assert!(
-            b <= d,
-            "invariant L-1 violated: borrows ({b}) > deposits ({d})"
+            redeemed > 1_000_000,
+            "supplier must receive accrued interest: {redeemed}"
         );
+        // The pool keeps the third party's 1-unit supply claim plus reserves.
+        assert_eq!(f.token.balance(&f.pool_id), f.pool.reserve(&f.asset) + 1);
     }
 
-    /// **L-2:** `borrow_index` is monotone non-decreasing across operations.
     #[test]
-    fn invariant_L2_borrow_index_monotone() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        let i0 = pool.borrow_index(&asset);
-        pool.supply(&user, &asset, &1_000_000);
-        let i1 = pool.borrow_index(&asset);
+    fn accounting_second_borrow_rebases_principal() {
+        let f = fixture();
+        let lp = Address::generate(&f.env);
+        let borrower = Address::generate(&f.env);
+        fund(&f, &lp, 1_000_000);
+        f.pool.supply(&lp, &f.asset, &1_000_000);
+
+        f.pool.borrow_raw(&f.admin, &borrower, &f.asset, &100_000);
+        let first = f.pool.debt_of(&borrower, &f.asset);
+        f.env
+            .ledger()
+            .set_sequence_number(f.env.ledger().sequence() + 50_000);
+        f.pool.borrow_raw(&f.admin, &borrower, &f.asset, &50_000);
+        let after = f.pool.debt_of(&borrower, &f.asset);
         assert!(
-            i1 >= i0,
-            "invariant L-2 violated: index decreased across a no-op"
-        );
-        pool.borrow(&user, &asset, &100_000);
-        let i2 = pool.borrow_index(&asset);
-        assert!(
-            i2 >= i1,
-            "invariant L-2 violated: index decreased after a borrow"
+            after >= first + 50_000,
+            "existing debt must be rebased, not dropped: first={first} after={after}"
         );
     }
 
-    /// **L-3:** `debt_of` equals `principal * borrow_index / snap.index` (within rounding).
     #[test]
-    fn invariant_L3_debt_of_matches_principal_times_index() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
+    fn accounting_readding_asset_preserves_state() {
+        let f = fixture();
+        let user = Address::generate(&f.env);
+        fund(&f, &user, 1_000);
+        f.pool.supply(&user, &f.asset, &1_000);
+        f.pool.add_asset(&AssetConfig {
+            asset: f.asset.clone(),
+            collateral_vault: f.vault_id.clone(),
+            oracle: f.oracle_id.clone(),
+            ltoken: Address::generate(&f.env),
+            token_address: f.token_addr.clone(),
+            base_rate_bps: 100,
             slope1_bps: 500,
             slope2_bps: 5_000,
             kink_bps: 8_000,
             reserve_factor_bps: 1_000,
             ltv_bps: 7_500,
         });
-        pool.supply(&user, &asset, &1_000_000);
-        pool.borrow(&user, &asset, &200_000);
-        let d = pool.debt_of(&user, &asset);
-        assert!(d >= 200_000, "debt should be >= borrowed principal");
-        // The principal is recorded at the index at borrow time, so a later
-        // call should not under-count.
-        let d2 = pool.debt_of(&user, &asset);
-        assert!(d2 >= d, "a second read should not under-count");
+        assert_eq!(f.pool.total_deposit(&f.asset), 1_000);
+        assert_eq!(f.pool.deposit_shares_of(&user, &f.asset), 1_000);
     }
 
-    /// **L-4:** First supplier gets 1:1 shares; later supplier gets proportional shares.
     #[test]
-    fn invariant_L4_share_math() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let a = Address::generate(&env);
-        let b = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        let s0 = pool.supply(&a, &asset, &1_000_000);
-        assert_eq!(s0, 1_000_000, "first supplier: 1:1 shares");
-        // Second supplier deposits the same amount with no borrows -> same shares.
-        let s1 = pool.supply(&b, &asset, &1_000_000);
-        assert_eq!(
-            s1, 1_000_000,
-            "second supplier of equal amount: equal shares"
-        );
+    fn accounting_reserve_can_be_withdrawn_by_admin() {
+        let f = fixture();
+        let lp = Address::generate(&f.env);
+        let borrower = Address::generate(&f.env);
+        fund(&f, &lp, 1_000_000);
+        f.pool.supply(&lp, &f.asset, &1_000_000);
+        f.pool.borrow_raw(&f.admin, &borrower, &f.asset, &500_000);
+        f.env
+            .ledger()
+            .set_sequence_number(f.env.ledger().sequence() + 200_000);
+        let third = Address::generate(&f.env);
+        fund(&f, &third, 1);
+        f.pool.supply(&third, &f.asset, &1);
+
+        let reserve = f.pool.reserve(&f.asset);
+        assert!(reserve > 0);
+        let treasury = Address::generate(&f.env);
+        f.pool.withdraw_reserve(&f.asset, &treasury, &reserve);
+        assert_eq!(f.token.balance(&treasury), reserve);
+        assert_eq!(f.pool.reserve(&f.asset), 0);
     }
 
-    /// **L-5:** `withdraw` rejects when the user has insufficient shares.
+    // ──────────────────────── RISK CHECKS ────────────────────────
+
     #[test]
-    #[should_panic]
-    fn invariant_L5_withdraw_rejects_insufficient_shares() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        pool.supply(&user, &asset, &100);
-        pool.withdraw(&user, &asset, &101);
+    fn risk_borrow_requires_collateral_and_enforces_ltv() {
+        let f = fixture();
+        let lp = Address::generate(&f.env);
+        let user = Address::generate(&f.env);
+        fund(&f, &lp, 1_000_000);
+        f.pool.supply(&lp, &f.asset, &1_000_000);
+        fund(&f, &user, 1_000);
+        f.pool.supply_collateral(&user, &f.asset, &1_000);
+
+        // 75% LTV: 750 is allowed, 751 is not.
+        f.pool.borrow(&user, &f.asset, &750);
+        let over = f.pool.try_borrow(&user, &f.asset, &1);
+        assert!(over.is_err(), "borrow above LTV must revert");
     }
 
-    /// **L-6:** `repay` cannot over-pay a user's outstanding debt.
     #[test]
-    fn invariant_L6_repay_caps_at_outstanding_debt() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        pool.supply(&user, &asset, &1_000_000);
-        pool.borrow(&user, &asset, &100_000);
-        let d = pool.debt_of(&user, &asset);
-        let repaid = pool.repay(&user, &asset, &1_000_000_000);
-        assert_eq!(repaid, d, "repay must be capped at outstanding debt");
-        assert_eq!(pool.debt_of(&user, &asset), 0);
+    fn risk_withdraw_collateral_blocks_unhealthy_position() {
+        let f = fixture();
+        let lp = Address::generate(&f.env);
+        let user = Address::generate(&f.env);
+        fund(&f, &lp, 1_000_000);
+        f.pool.supply(&lp, &f.asset, &1_000_000);
+        fund(&f, &user, 1_000);
+        f.pool.supply_collateral(&user, &f.asset, &1_000);
+        f.pool.borrow(&user, &f.asset, &750);
+
+        // Withdrawing 251 leaves 749 of collateral against 750 debt.
+        let out = f.pool.try_withdraw_collateral(&user, &f.asset, &251);
+        assert!(out.is_err(), "withdrawal breaching LTV must revert");
     }
 
-    /// **L-7:** `total_deposit_shares(asset) >= 0` always — share accounting
-    /// never goes negative across supply/withdraw cycles.
-    #[test]
-    fn invariant_L7_deposit_shares_never_negative() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        // `deposit_shares_total` is a private view; with a single user the
-        // user's share balance IS the aggregate, and per-user shares must
-        // never underflow below zero across supply/withdraw cycles.
-        assert_eq!(pool.deposit_shares_of(&user, &asset), 0);
-
-        pool.supply(&user, &asset, &1_000_000);
-        let shares = pool.deposit_shares_of(&user, &asset);
-        assert!(shares >= 0, "shares must never go negative");
-        pool.withdraw(&user, &asset, &shares);
-        assert_eq!(pool.deposit_shares_of(&user, &asset), 0);
-
-        // Withdrawing more than held reverts (L-5), so a fresh cycle still
-        // keeps the balance non-negative.
-        pool.supply(&user, &asset, &500);
-        pool.withdraw(&user, &asset, &pool.deposit_shares_of(&user, &asset));
-        assert!(pool.deposit_shares_of(&user, &asset) >= 0);
-    }
-
-    /// **L-8:** `accrue_interest` changes the borrow index but never the
-    /// `total_borrow` (interest is index-based, not principal-based).
-    #[test]
-    fn invariant_L8_accrue_does_not_change_total_borrow() {
-        use soroban_sdk::testutils::Ledger as _;
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let u1 = Address::generate(&env);
-        let u2 = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        pool.supply(&u1, &asset, &1_000_000);
-        pool.borrow(&u1, &asset, &200_000);
-
-        let total_before = pool.total_borrow(&asset);
-        let idx_before = pool.borrow_index(&asset);
-
-        // Advance the ledger so interest can accrue, then trigger accrual
-        // through a state-changing entry point (supply).
-        env.ledger()
-            .set_sequence_number(env.ledger().sequence() + 100_000);
-        pool.supply(&u2, &asset, &1);
-
-        // The index must have grown (accrual ran)…
-        assert!(
-            pool.borrow_index(&asset) > idx_before,
-            "borrow index should increase with time"
-        );
-        // …but total_borrow is untouched by accrual (L-8).
-        assert_eq!(pool.total_borrow(&asset), total_before);
-    }
-
-    /// **L-9:** `borrow_apy_bps` is monotone non-decreasing in utilization.
-    #[test]
-    fn invariant_L9_apy_monotone_in_utilization() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let u1 = Address::generate(&env);
-        let u2 = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        let apy0 = pool.borrow_apy_bps(&asset);
-        // No borrows -> apy = base_rate_bps = 0
-        assert_eq!(apy0, 0);
-        pool.supply(&u1, &asset, &1_000_000);
-        pool.borrow(&u1, &asset, &200_000); // 20% utilization
-        let apy20 = pool.borrow_apy_bps(&asset);
-        pool.supply(&u2, &asset, &1_000_000);
-        pool.borrow(&u2, &asset, &600_000); // total util: 800k/2M = 40%
-        let apy40 = pool.borrow_apy_bps(&asset);
-        assert!(apy20 > apy0, "apy must increase with utilization");
-        assert!(
-            apy40 >= apy20,
-            "apy must continue to increase up to the kink"
-        );
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // HEALTH FACTOR INVARIANT TESTS (L-10 through L-16)
-    // ═══════════════════════════════════════════════════════════════════════
-
-    /// **L-10:** `borrow` must verify `HF >= 1` — reverts when collateral is insufficient.
-    /// A user with no (or insufficient) collateral must not be able to borrow.
     #[test]
     #[should_panic(expected = "health factor too low")]
-    fn invariant_L10_borrow_rejects_insufficient_collateral() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let lp = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        // Supply from a separate liquidity provider so the pool has funds.
-        pool.supply(&lp, &asset, &1_000_000);
-        // Borrow without posting any collateral must panic.
-        pool.borrow(&user, &asset, &500_000);
+    fn risk_borrow_without_collateral_reverts() {
+        let f = fixture();
+        let lp = Address::generate(&f.env);
+        let user = Address::generate(&f.env);
+        fund(&f, &lp, 1_000_000);
+        f.pool.supply(&lp, &f.asset, &1_000_000);
+        f.pool.borrow(&user, &f.asset, &1);
     }
 
-    /// **L-10b:** Borrow exactly at the max LTV boundary (HF = 1.0 after borrow).
-    /// With 1000 collateral and 75% LTV, borrowing up to 750 should succeed.
-    #[test]
-    fn invariant_L10b_borrow_at_max_ltv_succeeds() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        // Post collateral first, then supply + borrow
-        pool.supply_collateral(&user, &asset, &1_000i128);
-        pool.supply(&user, &asset, &10_000i128);
-        // Borrow exactly at collateral value (HF = 1.0)
-        pool.borrow(&user, &asset, &1_000i128);
-        assert_eq!(pool.debt_of(&user, &asset), 1_000i128);
-    }
-
-    /// **L-10c:** Borrowing one unit above collateral must panic.
-    #[test]
-    #[should_panic(expected = "health factor too low")]
-    fn invariant_L10c_borrow_beyond_collateral_reverts() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let lp = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        // Supply from a separate LP so the pool has liquidity.
-        pool.supply(&lp, &asset, &5_000);
-        // Post 500 collateral (via supply_collateral, not supply).
-        pool.supply_collateral(&user, &asset, &500i128);
-        // Borrow 501 > 500 collateral → must panic
-        pool.borrow(&user, &asset, &501i128);
-    }
-
-    /// **L-11:** Health factor improves (or stays the same) after partial repay.
-    #[test]
-    fn invariant_L11_health_factor_improves_after_repay() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        pool.supply_collateral(&user, &asset, &1_000i128);
-        pool.supply(&user, &asset, &10_000i128);
-        pool.borrow(&user, &asset, &800i128);
-        let hf_before = pool.health_factor(&user, &asset);
-        // Repay half
-        pool.repay(&user, &asset, &400i128);
-        let hf_after = pool.health_factor(&user, &asset);
-        assert!(
-            hf_after > hf_before,
-            "L-11: HF must improve after repay: {hf_after} <= {hf_before}"
-        );
-    }
-
-    /// **L-12:** Health factor returns 0 for a user with no borrows.
-    #[test]
-    fn invariant_L12_health_factor_zero_for_no_borrows() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        // User has collateral but no debt
-        pool.supply_collateral(&user, &asset, &10_000i128);
-        let hf = pool.health_factor(&user, &asset);
-        assert_eq!(hf, 0, "L-12: HF must be 0 when no borrows exist");
-    }
-
-    /// **L-13:** Sequential borrows each reduce the health factor.
-    #[test]
-    fn invariant_L13_sequential_borrows_reduce_hf() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        pool.supply_collateral(&user, &asset, &1_000i128);
-        pool.supply(&user, &asset, &10_000i128);
-        // First borrow
-        pool.borrow(&user, &asset, &200i128);
-        let hf1 = pool.health_factor(&user, &asset);
-        // Second borrow
-        pool.borrow(&user, &asset, &300i128);
-        let hf2 = pool.health_factor(&user, &asset);
-        assert!(
-            hf2 < hf1,
-            "L-13: second borrow must reduce HF: {hf2} >= {hf1}"
-        );
-    }
-
-    /// **L-14:** Collateral withdrawal blocks when it would make the position underwater.
-    #[test]
-    #[should_panic(expected = "health factor too low")]
-    fn invariant_L14_cannot_borrow_after_collateral_becomes_insufficient() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let lp = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        // Supply from a separate LP so the pool has liquidity.
-        pool.supply(&lp, &asset, &1_000);
-        // Post just enough collateral for a small borrow.
-        pool.supply_collateral(&user, &asset, &100i128);
-        pool.borrow(&user, &asset, &100i128); // maxed out
-                                              // Cannot borrow more
-        pool.borrow(&user, &asset, &1i128); // even 1 unit must revert
-    }
-
-    /// **L-15:** Multi-user isolation — one user's borrow doesn't affect another's HF.
-    #[test]
-    fn invariant_L15_multi_user_hf_isolation() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let alice = Address::generate(&env);
-        let bob = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        // Alice: safe position
-        pool.supply_collateral(&alice, &asset, &1_000i128);
-        pool.supply(&alice, &asset, &5_000i128);
-        pool.borrow(&alice, &asset, &500i128);
-        let hf_alice = pool.health_factor(&alice, &asset);
-        // Bob: has no position at all
-        let hf_bob = pool.health_factor(&bob, &asset);
-        assert_eq!(hf_bob, 0, "Bob with no borrows must have HF=0");
-        assert!(hf_alice > 0, "Alice with borrows must have HF>0");
-    }
-
-    /// **L-16:** Health factor for a fully repaid position returns to 0.
-    #[test]
-    fn invariant_L16_hf_returns_zero_after_full_repay() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        pool.supply_collateral(&user, &asset, &1_000i128);
-        pool.supply(&user, &asset, &5_000i128);
-        pool.borrow(&user, &asset, &800i128);
-        assert!(pool.health_factor(&user, &asset) > 0);
-        // Fully repay
-        pool.repay(&user, &asset, &1_000_000i128);
-        assert_eq!(
-            pool.health_factor(&user, &asset),
-            0,
-            "HF must return to 0 after full repay"
-        );
-    }
-
-    // ──────────────────────── PAUSE TESTS ────────────────────────
+    // ──────────────────────── PAUSE ────────────────────────
 
     #[test]
-    fn test_pause_blocks_state_changes() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-
-        // Supply before pause works
-        pool.supply(&user, &asset, &1_000_000);
-        assert_eq!(pool.deposit_shares_of(&user, &asset), 1_000_000);
-
-        // Pause
-        pool.set_paused(&true);
-        assert!(pool.is_paused());
-    }
-
-    #[test]
-    #[should_panic(expected = "contract is paused")]
-    fn test_paused_supply_reverts() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        pool.set_paused(&true);
-        pool.supply(&user, &asset, &1_000_000);
-    }
-
-    #[test]
-    #[should_panic(expected = "contract is paused")]
-    fn test_paused_borrow_reverts() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        pool.supply_collateral(&user, &asset, &10_000i128);
-        pool.supply(&user, &asset, &10_000i128);
-        pool.set_paused(&true);
-        pool.borrow(&user, &asset, &1_000);
-    }
-
-    #[test]
-    fn test_unpause_restores_operations() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.mock_all_auths_allowing_non_root_auth();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let asset = Symbol::new(&env, "XLM");
-
-        let pool = LendingPoolClient::new(&env, &env.register(LendingPool {}, ()));
-        pool.initialize(&admin);
-        pool.set_skip_token_transfers(&true);
-        pool.add_asset(&AssetConfig {
-            asset: asset.clone(),
-            collateral_vault: Address::generate(&env),
-            oracle: Address::generate(&env),
-            ltoken: Address::generate(&env),
-            token_address: Address::generate(&env),
-            base_rate_bps: 0,
-            slope1_bps: 500,
-            slope2_bps: 5_000,
-            kink_bps: 8_000,
-            reserve_factor_bps: 1_000,
-            ltv_bps: 7_500,
-        });
-        pool.set_paused(&true);
-        assert!(pool.is_paused());
-        pool.set_paused(&false);
-        assert!(!pool.is_paused());
-        // Operations resume
-        pool.supply(&user, &asset, &1_000_000);
-        assert_eq!(pool.deposit_shares_of(&user, &asset), 1_000_000);
+    fn pause_blocks_state_changes_and_unpause_restores() {
+        let f = fixture();
+        let user = Address::generate(&f.env);
+        fund(&f, &user, 2_000);
+        f.pool.set_paused(&true);
+        assert!(f.pool.is_paused());
+        assert!(f.pool.try_supply(&user, &f.asset, &1_000).is_err());
+        f.pool.set_paused(&false);
+        assert!(!f.pool.is_paused());
+        f.pool.supply(&user, &f.asset, &1_000);
+        assert_eq!(f.pool.deposit_shares_of(&user, &f.asset), 1_000);
     }
 }

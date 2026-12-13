@@ -20,7 +20,8 @@ jobs:
       # soroban-sdk has MSRV 1.91.0 and its build.rs rejects
       # `wasm32-unknown-unknown` on newer toolchains, so `wasm32v1-none` is
       # required. See BUILD_ENV_NOTES.md.
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned for reproducible WASM hashes (verification/source-build.json).
+      - uses: dtolnay/rust-toolchain@1.91.0
         with:
           targets: wasm32v1-none
           components: rustfmt, clippy
@@ -33,6 +34,28 @@ jobs:
       - run: cargo check --workspace --locked --target wasm32v1-none --release
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build release WASM
+        run: cargo build --workspace --locked --target wasm32v1-none --release
+      - name: Verify source-build hashes
+        run: node scripts/check-source-build.mjs --wasm-dir target/wasm32v1-none/release
+
+  audit:
+    name: RustSec audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: audit
+      # Installs the scanner and fails the job on vulnerabilities in
+      # Cargo.lock. Advisory-with-no-fix warnings (e.g. unmaintained crates)
+      # are reported but do not fail without --deny warnings.
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
 
   evm:
     name: EVM (Solidity)

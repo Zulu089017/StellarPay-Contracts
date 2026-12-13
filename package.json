@@ -6,7 +6,7 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ZuLu0890/StellarPay-Contracts.git"
+    "url": "https://github.com/Zulu089017/StellarPay-Contracts.git"
   },
   "engines": {
     "node": ">=20"

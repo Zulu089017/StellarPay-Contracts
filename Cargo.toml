@@ -16,7 +16,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/Zulu089017/DeFi-Lending-StellarPay"
+repository = "https://github.com/Zulu089017/StellarPay-Contracts"
 
 [workspace.dependencies]
 soroban-sdk = "=29.0.1"

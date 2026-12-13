@@ -3,7 +3,7 @@
 ## Setup
 
 ```bash
-git clone https://github.com/ZuLu0890/StellarPay-Contracts.git
+git clone https://github.com/Zulu089017/StellarPay-Contracts.git
 cd StellarPay-Contracts
 rustup toolchain install 1.91.0 --target wasm32v1-none
 npm ci
