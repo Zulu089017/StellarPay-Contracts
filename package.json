@@ -38,7 +38,7 @@
     "hardhat": "^2.29.1",
     "prettier": "^3.3.3",
     "ts-node": "^10.9.2",
-    "typescript": "~5.9.3"
+    "typescript": "~7.0.2"
   },
   "overrides": {
     "ws": "^8.23.2",
