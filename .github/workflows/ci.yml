@@ -67,6 +67,8 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Audit EVM dependencies (fails on high/critical)
+        run: npm audit --audit-level=high
       - uses: actions/cache@v4
         with:
           path: |
