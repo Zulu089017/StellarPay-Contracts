@@ -37,8 +37,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Build release WASM
-        run: cargo build --workspace --locked --target wasm32v1-none --release
+      - name: Build release WASM (reproducible path remapping)
+        run: node scripts/build-wasm.mjs
       - name: Verify source-build hashes
         run: node scripts/check-source-build.mjs --wasm-dir target/wasm32v1-none/release
 

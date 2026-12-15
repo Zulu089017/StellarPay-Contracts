@@ -92,6 +92,10 @@ contract Bridge is
     error Bridge__BurnFailed();
     error Bridge__ReleaseReplayed(bytes32 stellarTxHash);
     error Bridge__TooManySignatures(uint256 count, uint256 max);
+    error Bridge__InvalidToken();
+    error Bridge__InvalidAmountRange(uint256 min, uint256 max);
+    error Bridge__DuplicateAttester(address attester);
+    error Bridge__InvalidTxHash();
 
     // ────────────────────────────── Structs ──────────────────────────────
 
@@ -267,6 +271,13 @@ contract Bridge is
         bytes[] calldata signatures
     ) external whenNotPaused nonReentrant {
         if (recipient == address(0)) revert Bridge__InvalidRecipient();
+        if (stellarTxHash == bytes32(0)) revert Bridge__InvalidTxHash();
+
+        TokenConfig memory cfg = tokenConfigs[token];
+        if (!cfg.enabled) revert Bridge__TokenDisabled(token);
+        if (amount < cfg.minAmount || amount > cfg.maxAmount) {
+            revert Bridge__AmountOutOfRange(amount, cfg.minAmount, cfg.maxAmount);
+        }
 
         // ── C4 FIX: Replay protection via stellarTxHash ──
         if (releasedNonces[stellarTxHash]) revert Bridge__ReleaseReplayed(stellarTxHash);
@@ -302,6 +313,10 @@ contract Bridge is
         uint256 minAmount,
         uint256 maxAmount
     ) external onlyOwner {
+        if (token == address(0)) revert Bridge__InvalidToken();
+        if (minAmount == 0 || minAmount > maxAmount) {
+            revert Bridge__InvalidAmountRange(minAmount, maxAmount);
+        }
         tokenConfigs[token] = TokenConfig(enabled, minAmount, maxAmount);
         emit TokenConfigUpdated(token, enabled, minAmount, maxAmount);
     }
@@ -322,13 +337,16 @@ contract Bridge is
     }
 
     function withdrawStuck(address token, address to, uint256 amount) external onlyOwner {
+        if (to == address(0)) revert Bridge__InvalidRecipient();
         IERC20(token).safeTransfer(to, amount);
     }
 
     // ────────────────────────────── Internal ────────────────────────────
 
     function _setAttesters(address[] calldata _attesters, uint256 _threshold) internal {
-        if (_threshold == 0 || _threshold > _attesters.length) {
+        // Strict < also applies at initialization so a 1-of-1 or full-quorum
+        // set cannot be installed through the initializer.
+        if (_threshold == 0 || _threshold >= _attesters.length) {
             revert Bridge__BadThreshold(_threshold, _attesters.length);
         }
 
@@ -338,9 +356,11 @@ contract Bridge is
             isAttester[old[i]] = false;
         }
 
-        // Set new attester flags
+        // Set new attester flags; duplicates would silently count the same
+        // key twice toward the threshold.
         for (uint256 i = 0; i < _attesters.length; i++) {
             if (_attesters[i] == address(0)) revert Bridge__ZeroAttester();
+            if (isAttester[_attesters[i]]) revert Bridge__DuplicateAttester(_attesters[i]);
             isAttester[_attesters[i]] = true;
         }
 

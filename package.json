@@ -13,7 +13,7 @@
   },
   "scripts": {
     "build": "npm run build:soroban && npm run compile:evm",
-    "build:soroban": "cargo build --workspace --locked --target wasm32v1-none --release",
+    "build:soroban": "node scripts/build-wasm.mjs",
     "compile:evm": "hardhat compile",
     "compile": "hardhat compile",
     "test": "npm run test:soroban && npm run test:evm",
@@ -26,7 +26,8 @@
     "deploy:testnet": "bash scripts/deploy-testnet.sh",
     "e2e:testnet": "node scripts/e2e-testnet.mjs",
     "validate:sep1": "python3 scripts/validate-sep1.py stellar.toml",
-    "format": "cargo fmt --all && prettier --write \"**/*.{json,md,yml,yaml,ts}\""
+    "format": "cargo fmt --all && prettier --write \"**/*.{json,md,yml,yaml,ts}\"",
+    "check:source-build": "node scripts/check-source-build.mjs"
   },
   "devDependencies": {
     "@nomicfoundation/hardhat-toolbox": "^5.0.0",

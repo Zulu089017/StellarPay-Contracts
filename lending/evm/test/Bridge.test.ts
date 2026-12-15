@@ -453,6 +453,189 @@ describe("Bridge", () => {
     ).to.be.revertedWithCustomError(bridge, "Bridge__NotAttester");
   });
 
+
+  it("release rejects replay of the same stellarTxHash", async () => {
+    const { attester1, attester2, recipient, token, bridge } = await deploy();
+    const amount = ethers.parseEther("1");
+    const stellarTxHash = ethers.hexlify(ethers.randomBytes(32));
+    const nonce = 1n;
+    const chainId = (await ethers.provider.getNetwork()).chainId;
+
+    const { sig: sig1 } = await signRelease(
+      await bridge.getAddress(),
+      Number(chainId),
+      attester1,
+      await token.getAddress(),
+      recipient.address,
+      amount,
+      stellarTxHash,
+      nonce,
+    );
+    const { sig: sig2 } = await signRelease(
+      await bridge.getAddress(),
+      Number(chainId),
+      attester2,
+      await token.getAddress(),
+      recipient.address,
+      amount,
+      stellarTxHash,
+      nonce,
+    );
+
+    await bridge
+      .connect(recipient)
+      .release(
+        await token.getAddress(),
+        recipient.address,
+        amount,
+        stellarTxHash,
+        nonce,
+        [sig1, sig2],
+      );
+    await expect(
+      bridge
+        .connect(recipient)
+        .release(
+          await token.getAddress(),
+          recipient.address,
+          amount,
+          stellarTxHash,
+          nonce,
+          [sig1, sig2],
+        ),
+    ).to.be.revertedWithCustomError(bridge, "Bridge__ReleaseReplayed");
+  });
+
+  it("release rejects zero stellarTxHash", async () => {
+    const { attester1, attester2, recipient, token, bridge } = await deploy();
+    const amount = ethers.parseEther("1");
+    const chainId = (await ethers.provider.getNetwork()).chainId;
+    const { sig: sig1 } = await signRelease(
+      await bridge.getAddress(),
+      Number(chainId),
+      attester1,
+      await token.getAddress(),
+      recipient.address,
+      amount,
+      ethers.ZeroHash,
+      1n,
+    );
+    const { sig: sig2 } = await signRelease(
+      await bridge.getAddress(),
+      Number(chainId),
+      attester2,
+      await token.getAddress(),
+      recipient.address,
+      amount,
+      ethers.ZeroHash,
+      1n,
+    );
+    await expect(
+      bridge
+        .connect(recipient)
+        .release(
+          await token.getAddress(),
+          recipient.address,
+          amount,
+          ethers.ZeroHash,
+          1n,
+          [sig1, sig2],
+        ),
+    ).to.be.revertedWithCustomError(bridge, "Bridge__InvalidTxHash");
+  });
+
+  it("release rejects disabled token and out-of-range amount", async () => {
+    const { owner, attester1, attester2, recipient, token, bridge } = await deploy();
+    const chainId = (await ethers.provider.getNetwork()).chainId;
+    const stellarTxHash = ethers.hexlify(ethers.randomBytes(32));
+    const amount = ethers.parseEther("1");
+    const { sig: sig1 } = await signRelease(
+      await bridge.getAddress(),
+      Number(chainId),
+      attester1,
+      await token.getAddress(),
+      recipient.address,
+      amount,
+      stellarTxHash,
+      1n,
+    );
+    const { sig: sig2 } = await signRelease(
+      await bridge.getAddress(),
+      Number(chainId),
+      attester2,
+      await token.getAddress(),
+      recipient.address,
+      amount,
+      stellarTxHash,
+      1n,
+    );
+
+    await expect(
+      bridge
+        .connect(recipient)
+        .release(
+          await token.getAddress(),
+          recipient.address,
+          ethers.parseEther("999999"),
+          stellarTxHash,
+          1n,
+          [sig1, sig2],
+        ),
+    ).to.be.revertedWithCustomError(bridge, "Bridge__AmountOutOfRange");
+
+    await bridge
+      .connect(owner)
+      .setTokenConfig(await token.getAddress(), false, ethers.parseEther("0.01"), ethers.parseEther("10000"));
+    await expect(
+      bridge
+        .connect(recipient)
+        .release(
+          await token.getAddress(),
+          recipient.address,
+          amount,
+          stellarTxHash,
+          1n,
+          [sig1, sig2],
+        ),
+    ).to.be.revertedWithCustomError(bridge, "Bridge__TokenDisabled");
+  });
+
+  it("setTokenConfig validates token and amount range", async () => {
+    const { owner, token, bridge } = await deploy();
+    await expect(
+      bridge
+        .connect(owner)
+        .setTokenConfig(ethers.ZeroAddress, true, 1n, 10n),
+    ).to.be.revertedWithCustomError(bridge, "Bridge__InvalidToken");
+    await expect(
+      bridge
+        .connect(owner)
+        .setTokenConfig(await token.getAddress(), true, 0n, 10n),
+    ).to.be.revertedWithCustomError(bridge, "Bridge__InvalidAmountRange");
+    await expect(
+      bridge
+        .connect(owner)
+        .setTokenConfig(await token.getAddress(), true, 10n, 5n),
+    ).to.be.revertedWithCustomError(bridge, "Bridge__InvalidAmountRange");
+  });
+
+  it("rejects duplicate attesters and full-quorum initialization", async () => {
+    const { owner, attester1, attester2, bridge } = await deploy();
+    await expect(
+      bridge
+        .connect(owner)
+        .setAttesters([attester1.address, attester1.address, attester2.address], 2),
+    ).to.be.revertedWithCustomError(bridge, "Bridge__DuplicateAttester");
+
+    const Bridge = await ethers.getContractFactory("Bridge");
+    await expect(
+      upgrades.deployProxy(Bridge, [[attester1.address], 1], {
+        initializer: "initialize",
+        unsafeAllow: ["constructor"],
+      }),
+    ).to.be.revertedWithCustomError(Bridge, "Bridge__BadThreshold");
+  });
+
   // ──────────────────────── attester / pause admin ────────────────────────
 
   it("setAttesters rejects threshold == length (B-5)", async () => {

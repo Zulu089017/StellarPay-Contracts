@@ -70,7 +70,7 @@ npm run verify -- --wasm-dir target/wasm32v1-none/release --strict
 
 ```bash
 # Soroban
-cargo build --workspace --locked --target wasm32v1-none --release
+node scripts/build-wasm.mjs   # pinned toolchain + path remapping for reproducible hashes
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
@@ -86,11 +86,12 @@ npm test               # cargo test + hardhat test
 npm run lint           # cargo fmt --check + clippy -D warnings
 ```
 
-The Rust suite is the primary gate: **123 tests** passed on 2026-12-13 with
+The Rust suite is the primary gate: **130 tests** passed on 2026-12-15 with
 Rust 1.91.0 / `wasm32v1-none` across 9 test binaries. The Hardhat suite has
-**17 passing** tests. Source-build hashes for all 8 WASM artifacts are recorded
+**22 passing** tests. Source-build hashes for all 8 WASM artifacts are recorded
 in [`verification/source-build.json`](verification/source-build.json) and
-checked by `scripts/check-source-build.mjs`.
+checked by `node scripts/build-wasm.mjs && node scripts/check-source-build.mjs`
+(path-remapped build; see [`BUILD_ENV_NOTES.md`](BUILD_ENV_NOTES.md)).
 
 ## Deploy
 

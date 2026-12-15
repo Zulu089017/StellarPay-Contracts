@@ -56,6 +56,8 @@ const VIRTUAL_DEPOSIT: i128 = 1;
 const INDEX_SCALE: i128 = 1_000_000_000_000_000_000;
 /// Basis-point denominator.
 const BPS_DENOM: i128 = 10_000;
+/// Protocol-wide ceiling on borrow LTV (75%), mirroring the controller cap.
+const MAX_LTV_BPS: u32 = 7_500;
 /// Ledger close time used for interest accrual (~5 seconds).
 const LEDGER_SECS: i128 = 5;
 /// Seconds per year (365 days).
@@ -467,15 +469,26 @@ impl LendingPool {
         }
         let remaining = existing.checked_sub(amount).expect("overflow");
 
-        let debt = Self::debt_of(env.clone(), user.clone(), asset.clone());
-        if debt > 0 {
+        // Aggregate across every configured asset: blocking withdrawal only
+        // against same-asset debt would let a user post collateral in asset B
+        // to borrow asset A, then withdraw asset B's backing while leaving
+        // asset A's debt unbacked.
+        let total_debt_value = Self::total_debt_value_internal(&env, &user);
+        if total_debt_value > 0 {
+            // Compare against aggregate borrowing power *after* the removal so
+            // healthy multi-asset portfolios are not blocked by collateral in
+            // other assets that still backs the debt.
+            let existing_value = Self::oracle_value(&env, &cfg.oracle, &asset, existing);
             let remaining_value = Self::oracle_value(&env, &cfg.oracle, &asset, remaining);
-            let debt_value = Self::oracle_value(&env, &cfg.oracle, &asset, debt);
-            if debt_value.checked_mul(BPS_DENOM).expect("overflow")
-                > remaining_value
-                    .checked_mul(cfg.ltv_bps as i128)
-                    .expect("overflow")
-            {
+            let removed_value = existing_value
+                .checked_sub(remaining_value)
+                .expect("overflow");
+            let effective_ltv = cfg.ltv_bps.min(MAX_LTV_BPS) as i128;
+            let reduced_power = removed_value.checked_mul(effective_ltv).expect("overflow");
+            let power_after = Self::borrow_power_internal(&env, &user)
+                .checked_sub(reduced_power)
+                .expect("overflow");
+            if total_debt_value.checked_mul(BPS_DENOM).expect("overflow") > power_after {
                 panic!("health factor too low");
             }
         }
@@ -671,6 +684,45 @@ impl LendingPool {
         }
     }
 
+    /// Total oracle USD value (1e7 scale) of a user's debt across every
+    /// configured asset. Used by the LTV gates so no asset's debt can be
+    /// ignored when borrowing or withdrawing collateral.
+    fn total_debt_value_internal(env: &Env, user: &Address) -> i128 {
+        let assets = Self::assets(env.clone());
+        let mut total = 0i128;
+        for i in 0u32..assets.len() {
+            let asset = assets.get(i).unwrap();
+            let debt = Self::debt_of(env.clone(), user.clone(), asset.clone());
+            if debt > 0 {
+                let cfg = Self::asset_config(env, &asset);
+                let value = Self::oracle_value(env, &cfg.oracle, &asset, debt);
+                total = total.checked_add(value).expect("overflow");
+            }
+        }
+        total
+    }
+
+    /// Borrowing capacity scaled by `BPS_DENOM`: sum over every configured
+    /// asset of collateral_value * min(asset LTV, MAX_LTV_BPS). Compare
+    /// against `total_debt_value * BPS_DENOM`.
+    fn borrow_power_internal(env: &Env, user: &Address) -> i128 {
+        let assets = Self::assets(env.clone());
+        let mut power = 0i128;
+        for i in 0u32..assets.len() {
+            let asset = assets.get(i).unwrap();
+            let cfg = Self::asset_config(env, &asset);
+            let coll = Self::vault_position(env, &cfg.collateral_vault, user, &asset);
+            if coll > 0 {
+                let value = Self::oracle_value(env, &cfg.oracle, &asset, coll);
+                let ltv = cfg.ltv_bps.min(MAX_LTV_BPS) as i128;
+                power = power
+                    .checked_add(value.checked_mul(ltv).expect("overflow"))
+                    .expect("overflow");
+            }
+        }
+        power
+    }
+
     /// Weighted collateral value across every configured asset (each asset's
     /// value multiplied by its vault liquidation threshold). Used by the
     /// liquidation engine as the numerator of the aggregate health check.
@@ -733,17 +785,17 @@ impl LendingPool {
         }
 
         if check_ltv {
-            let collateral = Self::vault_position(env, &cfg.collateral_vault, user, asset);
-            let total_debt = Self::debt_of(env.clone(), user.clone(), asset.clone())
-                .checked_add(amount)
+            // Value existing debt across *all* configured assets plus this new
+            // draw against total borrowing power (each collateral asset valued
+            // at its oracle price and capped LTV). Checking only the borrowed
+            // asset's own collateral/debt allowed multi-asset bypasses.
+            let existing_debt_value = Self::total_debt_value_internal(env, user);
+            let new_debt_value = Self::oracle_value(env, &cfg.oracle, asset, amount);
+            let total_debt_value = existing_debt_value
+                .checked_add(new_debt_value)
                 .expect("overflow");
-            let collateral_value = Self::oracle_value(env, &cfg.oracle, asset, collateral);
-            let debt_value = Self::oracle_value(env, &cfg.oracle, asset, total_debt);
-            if debt_value.checked_mul(BPS_DENOM).expect("overflow")
-                > collateral_value
-                    .checked_mul(cfg.ltv_bps as i128)
-                    .expect("overflow")
-            {
+            let borrow_power = Self::borrow_power_internal(env, user);
+            if total_debt_value.checked_mul(BPS_DENOM).expect("overflow") > borrow_power {
                 panic!("health factor too low");
             }
         }
@@ -1317,6 +1369,122 @@ mod tests {
         // Withdrawing 251 leaves 749 of collateral against 750 debt.
         let out = f.pool.try_withdraw_collateral(&user, &f.asset, &251);
         assert!(out.is_err(), "withdrawal breaching LTV must revert");
+    }
+
+    #[test]
+    fn risk_multi_asset_debt_blocks_single_asset_withdraw_and_borrow() {
+        let f = fixture();
+        let lp = Address::generate(&f.env);
+        let user = Address::generate(&f.env);
+
+        // Configure a second asset (USDC) with its own oracle feed and token.
+        let token_admin = Address::generate(&f.env);
+        let token2_addr = f
+            .env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
+        let sac2 = token::StellarAssetClient::new(&f.env, &token2_addr);
+        let asset2 = Symbol::new(&f.env, "USDC");
+        f.vault.set_token_address(&asset2, &token2_addr);
+        let oracle = oracle::OracleClient::new(&f.env, &f.oracle_id);
+        oracle.add_publisher(&f.admin);
+        oracle.set_asset_config(&asset2, &300u64, &1u32);
+        oracle.set_price(&f.admin, &asset2, &10_000_000i128);
+        f.pool.add_asset(&AssetConfig {
+            asset: asset2.clone(),
+            collateral_vault: f.vault_id.clone(),
+            oracle: f.oracle_id.clone(),
+            ltoken: Address::generate(&f.env),
+            token_address: token2_addr.clone(),
+            base_rate_bps: 0,
+            slope1_bps: 500,
+            slope2_bps: 5_000,
+            kink_bps: 8_000,
+            reserve_factor_bps: 1_000,
+            ltv_bps: 7_500,
+        });
+
+        // Fund pool liquidity in both assets.
+        fund(&f, &lp, 1_000_000);
+        f.pool.supply(&lp, &f.asset, &1_000_000);
+        sac2.mint(&lp, &1_000_000);
+        f.pool.supply(&lp, &asset2, &1_000_000);
+
+        // 1,000 XLM collateral -> 750 XLM borrowing power/borrow.
+        fund(&f, &user, 1_000);
+        f.pool.supply_collateral(&user, &f.asset, &1_000);
+        f.pool.borrow(&user, &f.asset, &750);
+        // Post 1,000 USDC collateral -> +750 power, borrow 750 USDC.
+        sac2.mint(&user, &1_000);
+        f.pool.supply_collateral(&user, &asset2, &1_000);
+        f.pool.borrow(&user, &asset2, &750);
+
+        // Aggregate debt (1,500) now equals aggregate borrowing power (1,500).
+        // Borrowing one more unit of *either* asset must fail even though the
+        // borrowed asset's own collateral is untouched.
+        assert!(f.pool.try_borrow(&user, &asset2, &1).is_err());
+        assert!(f.pool.try_borrow(&user, &f.asset, &1).is_err());
+
+        // Withdrawing one unit of collateral in XLM or USDC leaves aggregate
+        // power below aggregate debt and must also fail.
+        assert!(f.pool.try_withdraw_collateral(&user, &f.asset, &1).is_err());
+        assert!(f.pool.try_withdraw_collateral(&user, &asset2, &1).is_err());
+    }
+
+    #[test]
+    fn risk_multi_asset_collateral_supports_partial_withdraw() {
+        let f = fixture();
+        let lp = Address::generate(&f.env);
+        let user = Address::generate(&f.env);
+
+        let token_admin = Address::generate(&f.env);
+        let token2_addr = f
+            .env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
+        let sac2 = token::StellarAssetClient::new(&f.env, &token2_addr);
+        let asset2 = Symbol::new(&f.env, "USDC");
+        f.vault.set_token_address(&asset2, &token2_addr);
+        let oracle = oracle::OracleClient::new(&f.env, &f.oracle_id);
+        oracle.add_publisher(&f.admin);
+        oracle.set_asset_config(&asset2, &300u64, &1u32);
+        oracle.set_price(&f.admin, &asset2, &10_000_000i128);
+        f.pool.add_asset(&AssetConfig {
+            asset: asset2.clone(),
+            collateral_vault: f.vault_id.clone(),
+            oracle: f.oracle_id.clone(),
+            ltoken: Address::generate(&f.env),
+            token_address: token2_addr.clone(),
+            base_rate_bps: 0,
+            slope1_bps: 500,
+            slope2_bps: 5_000,
+            kink_bps: 8_000,
+            reserve_factor_bps: 1_000,
+            ltv_bps: 7_500,
+        });
+
+        fund(&f, &lp, 1_000_000);
+        f.pool.supply(&lp, &f.asset, &1_000_000);
+        sac2.mint(&lp, &1_000_000);
+        f.pool.supply(&lp, &asset2, &1_000_000);
+
+        // 1,000 XLM + 1,000 USDC collateral (1,500 aggregate power), 750 XLM debt.
+        fund(&f, &user, 1_000);
+        f.pool.supply_collateral(&user, &f.asset, &1_000);
+        sac2.mint(&user, &1_000);
+        f.pool.supply_collateral(&user, &asset2, &1_000);
+        f.pool.borrow(&user, &f.asset, &750);
+
+        // Withdrawing 750 XLM leaves 250 XLM (187.5 power) + USDC (750 power)
+        // = 937.5 aggregate power, which still covers the 750 debt even though
+        // the remaining XLM alone would not.
+        f.pool.withdraw_collateral(&user, &f.asset, &750);
+        assert_eq!(f.pool.collateral_of(&user, &f.asset), 250);
+        // A further 251 XLM would drop power to 749.25 < 750 debt.
+        assert!(f
+            .pool
+            .try_withdraw_collateral(&user, &f.asset, &251)
+            .is_err());
     }
 
     #[test]
