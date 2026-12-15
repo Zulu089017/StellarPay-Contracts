@@ -40,7 +40,7 @@ jobs:
       - name: Record result
         if: always()
         run: node scripts/verify-deployments.mjs --json --wasm-dir target/wasm32v1-none/release > parity-result.json || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: parity-result
