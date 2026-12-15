@@ -137,13 +137,15 @@ verification/   testnet lifecycle evidence
 
 ## CI and security
 
-- CI is configured to run `cargo fmt`, strict Clippy, `cargo test`, the
-  reproducible WASM build and source-build hash check, then Hardhat
-  compile/test and Slither. The first GitHub Actions run is still pending.
-- A separate `cargo audit` job scans RustSec advisories.
+- CI runs `cargo fmt`, strict Clippy, `cargo test`, the reproducible WASM build
+  and source-build hash check, then Hardhat compile/test and Slither on every
+  push and pull request.
+- A separate `cargo audit` job scans RustSec advisories. A local run on
+  2026-12-15 exited 0 with 15 allowed warnings; two host-only advisories are
+  ignored with rationale in `.cargo/audit.toml`.
 - `npm audit --audit-level=high` is blocking for the EVM toolchain: 0
-  high/critical as of 2026-12-13, with `ws`, `lodash`, `serialize-javascript`
-  and `tmp` overridden. The remaining 19 moderate findings are dev tooling.
+  high/critical as of 2026-12-15, with `ws`, `lodash`, `serialize-javascript`
+  and `tmp` overridden. The remaining 46 low/moderate findings are dev tooling.
 - CodeQL analyzes Rust and TypeScript; Dependabot tracks Cargo, npm and GitHub
   Actions.
 - Report vulnerabilities through [`SECURITY.md`](SECURITY.md), not public
