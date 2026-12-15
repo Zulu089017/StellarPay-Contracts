@@ -51,10 +51,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: audit
-      # Installs the scanner and fails the job on vulnerabilities in
+      # Installs the pinned scanner and fails the job on vulnerabilities in
       # Cargo.lock. Advisory-with-no-fix warnings (e.g. unmaintained crates)
       # are reported but do not fail without --deny warnings.
-      - run: cargo install cargo-audit --locked
+      - run: cargo install cargo-audit --version 0.23.0 --locked
       - run: cargo audit
 
   evm:
