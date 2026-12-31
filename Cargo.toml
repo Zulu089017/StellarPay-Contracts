@@ -19,7 +19,7 @@ license = "Apache-2.0"
 repository = "https://github.com/Zulu089017/StellarPay-Contracts"
 
 [workspace.dependencies]
-soroban-sdk = "=29.0.1"
+soroban-sdk = "=30.1.0"
 
 # NOTE: soroban-token-sdk / stellar-asset-sdk are intentionally NOT declared.
 # They were previously pinned at 21.0.0 but are not used by any contract in

@@ -20,7 +20,7 @@ FRONTEND_TOML_PATH=../StellarPay-Frontend/public/.well-known/stellar.toml \
 ```
 
 The current deployment is the **2026-11-04 snapshot** (7 contracts, soroban-sdk
-27.0.6). The tree now pins 29.0.1, so local build hashes differ and parity is
+27.0.6). The tree now pins 30.1.0, so local build hashes differ and parity is
 **not** claimed for the current source; see `../DEPLOYMENTS.md` and
 `../verification/source-build.json`. The 2026-08-09 set is superseded and
 preserved for history in `DEPLOYMENTS.md`.
