@@ -144,10 +144,21 @@ verification/   testnet lifecycle evidence
   2026-12-15 exited 0 with 15 allowed warnings; two host-only advisories are
   ignored with rationale in `.cargo/audit.toml`.
 - `npm audit --audit-level=high` is blocking for the EVM toolchain: 0
-  high/critical as of 2026-12-15, with `ws`, `lodash`, `serialize-javascript`
-  and `tmp` overridden. The remaining 46 low/moderate findings are dev tooling.
+  high/critical as of 2026-12-31, with `axios ^1.23.0`, `ws ^8.23.4`, `lodash`,
+  `serialize-javascript` and `tmp` overridden. The remaining 12 moderate
+  findings are dev tooling (Hardhat/ethers v5 stack); the fix needs a breaking
+  Hardhat 3 upgrade and is not done yet.
 - CodeQL analyzes Rust and TypeScript; Dependabot tracks Cargo, npm and GitHub
-  Actions.
+  Actions. Branch protection (`main`), secret scanning, push protection,
+  Dependabot alerts and read-only default workflow permissions are enabled and
+  verified. `CODEOWNERS` assigns review to `@ZuLu0890`; actions are pinned to
+  commit SHAs.
+- The unverified `spg.xyz` email/Twitter values were removed from
+  `stellar.toml`; the SEP-1 validator rejects unowned email domains.
+- Redeployment to fix the 0/6 WASM parity is tracked in
+  [issue #14](https://github.com/Zulu089017/StellarPay-Contracts/issues/14)
+  and needs maintainer signing keys. See the
+  [2026-12-31 remediation record](https://github.com/Zulu089017/StellarPay-Documentation/blob/main/security-remediation-2026-12-31.md).
 - Report vulnerabilities through [`SECURITY.md`](SECURITY.md), not public
   issues. Community participation follows [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 
