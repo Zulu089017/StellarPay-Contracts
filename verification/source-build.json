@@ -6,7 +6,8 @@
   "target": "wasm32v1-none",
   "profile": "release",
   "build_env": {
-    "SOROBAN_SDK_BUILD_SYSTEM_SUPPORTS_SPEC_SHAKING_V2": "1"
+    "SOROBAN_SDK_BUILD_SYSTEM_SUPPORTS_SPEC_SHAKING_V2": "1",
+    "RUSTFLAGS": "--remap-path-prefix=$CARGO_HOME/registry/src=/cargo/registry/src --remap-path-prefix=<repo-root>=/workspace"
   },
   "spec_shaking": false,
   "deployed_parity": {
@@ -16,43 +17,47 @@
   "contracts": {
     "collateral_vault": {
       "wasm": "collateral_vault.wasm",
-      "sha256": "7f147d5edb1f5484503cb680568fade0d610679f080696ddda96833a35b80b8f",
-      "bytes": 21293
+      "sha256": "b5075f4ecea80f2b8093b93b03fbed84b80d5b54a99683a9b7539250913b03e0",
+      "bytes": 21277
     },
     "governance": {
       "wasm": "governance.wasm",
-      "sha256": "6ac44478543e1d88acd7db9773b294ad5325be2c5ae3851d777a192036a1d5bb",
+      "sha256": "11fe3aaa41fb2d333513a926841107a3c7cce98c2a5a583cd1e07d6b9402ed86",
       "bytes": 23890
     },
     "lending_controller": {
       "wasm": "lending_controller.wasm",
-      "sha256": "89bc14aeb161ea22331d56bb06ec277dda2386fab8c1e0d3b47c3a79df3f5282",
-      "bytes": 51448
+      "sha256": "78ddb1ce5e15ced73288c45d1b0d1cf2e010b2e2ce82e9a799dcc76c14f93db9",
+      "bytes": 52214
     },
     "lending_pool": {
       "wasm": "lending_pool.wasm",
-      "sha256": "b056f2a97dcdda2d2aca48b049298898b2ac07a68b86d77b68fe96029527ea60",
-      "bytes": 53778
+      "sha256": "023ea0de1b2928cccc0e267cf54bcb51f26320ab01441920a06cc295efb11c97",
+      "bytes": 54798
     },
     "liquidation": {
       "wasm": "liquidation.wasm",
-      "sha256": "640d6ac78a5a1416ef9bc4616409e4898f60d1a3633a37fa4ebf368dcb569081",
-      "bytes": 22098
+      "sha256": "0c055ff853c53365f7e2999bf36352268db004cf457805cb3ee7edacc7bd8f05",
+      "bytes": 23224
     },
     "oracle": {
       "wasm": "oracle.wasm",
-      "sha256": "68fda27d649cd7267259a00876420f8b6a835621227eda7e5f57c5f07e57c242",
-      "bytes": 26676
+      "sha256": "88003d7395a13146b5f72a256cffb2b781a3a815db58d4eb05c2ecd44cc1a5c1",
+      "bytes": 29086
     },
     "rewards": {
       "wasm": "rewards.wasm",
-      "sha256": "ed885c2360804337b23187032d0111e12a753e1d7403b3da02ee01f7f3411199",
+      "sha256": "c4f179195c2dea754f7d1bea24a92f5e02d8a8325b4a9a712e19b5452f40d0eb",
       "bytes": 23901
     },
     "wrapped_asset": {
       "wasm": "wrapped_asset.wasm",
-      "sha256": "95bb71455f0c50d67766ea9e540a1cbbd084387acc2f738f75084f39153ea119",
+      "sha256": "05a015fd403db76c780a78f1bbbf5596eade9e307f3cacd7eec3a58907957437",
       "bytes": 18695
     }
+  },
+  "reproducible_build": {
+    "script": "scripts/build-wasm.mjs",
+    "note": "soroban-sdk embeds absolute registry source paths in panic locations; scripts/build-wasm.mjs remaps them so hashes are identical across machines and CI."
   }
 }
