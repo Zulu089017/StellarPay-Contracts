@@ -46,6 +46,10 @@ pub enum DataKey {
     LastAcceptedPrice(Symbol),
     /// asset => per-update deviation cap in bps
     MaxDeviationBps(Symbol),
+    /// Configured asset list: index => Symbol
+    AssetList(u32),
+    /// Number of configured assets
+    AssetListLen,
 }
 
 #[contracttype]
@@ -87,6 +91,14 @@ impl Oracle {
 
     pub fn add_publisher(env: Env, publisher: Address) {
         Self::require_admin(&env);
+        let already: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Publisher(publisher.clone()))
+            .unwrap_or(false);
+        if already {
+            panic!("already publisher");
+        }
         env.storage()
             .persistent()
             .set(&DataKey::Publisher(publisher.clone()), &true);
@@ -94,13 +106,23 @@ impl Oracle {
         AddPub { publisher }.publish(&env);
     }
 
-    /// Remove a publisher from the whitelist. Admin-only.
+    /// Remove a publisher from the whitelist. Admin-only. Also clears any
+    /// stored price/report for this publisher so a later re-add cannot
+    /// revive outdated quotes.
     pub fn remove_publisher(env: Env, publisher: Address) {
         Self::require_admin(&env);
         env.storage()
             .persistent()
             .remove(&DataKey::Publisher(publisher.clone()));
         Self::remove_from_publisher_list(&env, &publisher);
+        for asset in Self::configured_assets(&env) {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::PublisherPrice(asset.clone(), publisher.clone()));
+            env.storage()
+                .persistent()
+                .remove(&DataKey::PublisherUpdated(asset.clone(), publisher.clone()));
+        }
     }
 
     /// Check whether an address is a registered publisher.
@@ -115,6 +137,23 @@ impl Oracle {
         Self::require_admin(&env);
         if min_publishers == 0 {
             panic!("min_publishers must be >= 1");
+        }
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::AssetConfig(asset.clone()))
+        {
+            let len: u32 = env
+                .storage()
+                .instance()
+                .get(&DataKey::AssetListLen)
+                .unwrap_or(0);
+            env.storage()
+                .instance()
+                .set(&DataKey::AssetList(len), &asset);
+            env.storage()
+                .instance()
+                .set(&DataKey::AssetListLen, &(len + 1));
         }
         env.storage().persistent().set(
             &DataKey::AssetConfig(asset.clone()),
@@ -232,9 +271,14 @@ impl Oracle {
             let updated: u64 = env
                 .storage()
                 .persistent()
-                .get(&DataKey::PublisherUpdated(asset.clone(), pub_addr))
+                .get(&DataKey::PublisherUpdated(asset.clone(), pub_addr.clone()))
                 .unwrap_or(0);
-            if now.saturating_sub(updated) <= effective_ttl {
+            let price: i128 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::PublisherPrice(asset.clone(), pub_addr.clone()))
+                .unwrap_or(0);
+            if price > 0 && now.saturating_sub(updated) <= effective_ttl {
                 count += 1;
             }
         }
@@ -299,7 +343,7 @@ impl Oracle {
                 let price: i128 = env
                     .storage()
                     .persistent()
-                    .get(&DataKey::PublisherPrice(asset.clone(), pub_addr))
+                    .get(&DataKey::PublisherPrice(asset.clone(), pub_addr.clone()))
                     .unwrap_or(0);
                 if price > 0 {
                     return Some(price);
@@ -446,6 +490,27 @@ impl Oracle {
     }
 
     // ──────────────────────────── Admin ────────────────────────────
+
+    fn configured_assets(env: &Env) -> Vec<Symbol> {
+        let mut assets = Vec::new(env);
+        // Asset configs are stored per Symbol; track via a dedicated list
+        // when configured below.
+        let len: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::AssetListLen)
+            .unwrap_or(0);
+        for i in 0u32..len {
+            if let Some(asset) = env
+                .storage()
+                .instance()
+                .get::<DataKey, Symbol>(&DataKey::AssetList(i))
+            {
+                assets.push_back(asset);
+            }
+        }
+        assets
+    }
 
     fn require_admin(env: &Env) {
         let admin: Address = env
@@ -611,5 +676,39 @@ mod tests {
         oracle.set_price(&p1, &asset, &50_000_000i128);
         let peeked = oracle.peek_price(&asset);
         assert_eq!(peeked, Some(50_000_000i128));
+    }
+
+    /// O-6: Registering the same publisher twice is rejected so one key
+    /// cannot be counted multiple times toward the aggregation quorum.
+    #[test]
+    #[should_panic(expected = "already publisher")]
+    fn invariant_O6_duplicate_publisher_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let pub_ = Address::generate(&env);
+        let oracle = OracleClient::new(&env, &env.register(Oracle {}, ()));
+        oracle.initialize(&admin);
+        oracle.add_publisher(&pub_);
+        oracle.add_publisher(&pub_);
+    }
+
+    /// O-7: Removing a publisher clears its stored reports and old quotes
+    /// cannot be revived by re-adding the same address.
+    #[test]
+    fn invariant_O7_removed_publisher_quote_not_revived() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (oracle, asset, pubs) = setup_with_publishers(&env, 1);
+        let p1 = pubs.get(0).unwrap();
+        let p2 = Address::generate(&env);
+        oracle.set_price(&p1, &asset, &10_000_000i128);
+        assert_eq!(oracle.publisher_count(&asset), 1u32);
+        oracle.remove_publisher(&p1);
+        oracle.add_publisher(&p2);
+        assert_eq!(oracle.publisher_count(&asset), 0u32);
+        oracle.remove_publisher(&p1);
+        oracle.add_publisher(&p1);
+        assert_eq!(oracle.publisher_count(&asset), 0u32);
     }
 }
