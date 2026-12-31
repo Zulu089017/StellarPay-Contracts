@@ -1,0 +1,15 @@
+# CODEOWNERS — default reviewers for StellarPay Contracts
+*                               @ZuLu0890
+/lending/                       @ZuLu0890
+/collateral/                    @ZuLu0890
+/liquidation/                   @ZuLu0890
+/oracle/                        @ZuLu0890
+/rewards/                       @ZuLu0890
+/treasury/                      @ZuLu0890
+/governance/                    @ZuLu0890
+/integration-tests/             @ZuLu0890
+/scripts/                       @ZuLu0890
+/deployments/                   @ZuLu0890
+/verification/                  @ZuLu0890
+/.github/                       @ZuLu0890
+SECURITY.md                     @ZuLu0890
