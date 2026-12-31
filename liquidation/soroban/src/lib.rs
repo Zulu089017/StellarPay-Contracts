@@ -85,9 +85,11 @@ impl Liquidation {
         }
     }
 
-    /// Liquidate `repay_amount` of `borrower`'s debt in `debt_asset`.
+    /// Liquidate up to `repay_amount` of `borrower`'s debt in `debt_asset`.
     /// Returns the amount of `collateral_asset` actually seized and sent to
-    /// the `liquidator`.
+    /// the `liquidator`. If the available collateral cannot cover the full
+    /// requested repayment plus bonus, the repayment is scaled down to what
+    /// the collateral covers (partial liquidation; residual debt is bad debt).
     ///
     /// Cross-contract calls:
     ///   1. `pool.debt_of(borrower, debt_asset)` — read outstanding debt
@@ -100,7 +102,8 @@ impl Liquidation {
     /// - `"position healthy"` if collateral_value <= debt_value (healthy position)
     /// - `"position healthy"` if `debt_value <= coll_value * liq_threshold / 10_000`
     /// - `"exceeds close factor"` if `repay_amount > close_factor * outstanding / 10_000`
-    /// - `"insufficient collateral to seize"` if vault balance < computed seize
+    /// - `"insufficient collateral to seize"` if collateral cannot cover even
+    ///   one unit of repayment (bad debt beyond collateral is left on the pool)
     /// - `"oracle price unavailable"` if oracle price cannot be read
     /// - `"stale price"` if oracle price is stale
     /// - `"oracle overflow"` if arithmetic overflows
@@ -165,49 +168,63 @@ impl Liquidation {
         }
 
         let bonus_mult = 10_000i128 + cfg.bonus_bps as i128;
-        // seize_value_usd = repay_value * (1 + bonus_bps/10000)
-        let seize_value_usd = repay_value.checked_mul(bonus_mult).expect("overflow") / 10_000i128;
 
-        // Convert USD value back to collateral token units.
-        // value_of returns: amount * price / 10^7 (7-dec token units convention)
-        // so amount = value_usd * 10^7 / price
-        let seize_units_total = seize_value_usd
-            .checked_mul(10_000_000i128)
-            .expect("overflow")
-            / coll_price;
-
-        // Fee is taken from the bonus portion in collateral units.
-        let bonus_value_usd = repay_value
-            .checked_mul(cfg.bonus_bps as i128)
-            .expect("overflow")
-            / 10_000i128;
-        let fee_value_usd = bonus_value_usd
-            .checked_mul(cfg.fee_bps as i128)
-            .expect("overflow")
-            / 10_000i128;
-        let fee_units = fee_value_usd.checked_mul(10_000_000i128).expect("overflow") / coll_price;
-
-        let seize_amount = seize_units_total.saturating_sub(fee_units);
-        if seize_amount <= 0 {
-            panic!("insufficient collateral to seize");
-        }
-
-        // Total leaving the borrower: seize_amount + fee = seize_units_total.
-        // Must not exceed their collateral balance.
-        if seize_units_total > coll_balance {
-            panic!("insufficient collateral to seize");
+        // ── 5b. Cap repayment to what the available collateral can cover ──
+        // Insolvent borrowers may have less collateral than the requested
+        // repayment plus bonus would seize. Scale the repayment down instead
+        // of reverting, so liquidators can still close the position up to
+        // its collateral value. Any debt left above collateral value remains
+        // on the pool's books as bad debt.
+        let mut effective_repay = repay_amount;
+        let (initial_seize, _, _) =
+            Self::seize_breakdown(repay_value, bonus_mult, cfg.fee_bps, coll_price);
+        if initial_seize > coll_balance {
+            let coll_value = Self::oracle_value(&env, &cfg.oracle, &collateral_asset, coll_balance);
+            let max_repay_value =
+                coll_value.checked_mul(10_000i128).expect("overflow") / bonus_mult;
+            let debt_price = Self::oracle_price(&env, &cfg.oracle, &debt_asset);
+            if debt_price <= 0 {
+                panic!("oracle price unavailable");
+            }
+            effective_repay = max_repay_value
+                .checked_mul(10_000_000i128)
+                .expect("overflow")
+                / debt_price;
+            if effective_repay > repay_amount {
+                effective_repay = repay_amount;
+            }
+            if effective_repay <= 0 {
+                panic!("insufficient collateral to seize");
+            }
         }
 
         // ── 6. Repay debt on behalf of borrower (liquidator pays) ──
         // The liquidation contract itself is the registered pool operator.
-        Self::pool_repay_on_behalf(
+        // The pool caps repayment at the borrower's outstanding debt and
+        // returns the amount actually repaid; size the seize from that value.
+        let repaid = Self::pool_repay_on_behalf(
             &env,
             &cfg.pool,
             &liquidator,
             &borrower,
             &debt_asset,
-            &repay_amount,
+            &effective_repay,
         );
+        if repaid <= 0 {
+            panic!("amount must be positive");
+        }
+        let actual_repay_value = Self::oracle_value(&env, &cfg.oracle, &debt_asset, repaid);
+        let (actual_total, actual_seize, actual_fee) =
+            Self::seize_breakdown(actual_repay_value, bonus_mult, cfg.fee_bps, coll_price);
+        let (seize_amount, fee_units) = if actual_total > coll_balance {
+            let (_, seize, fee) = Self::clamp_to_collateral(actual_total, actual_fee, coll_balance);
+            (seize, fee)
+        } else {
+            (actual_seize, actual_fee)
+        };
+        if seize_amount <= 0 {
+            panic!("insufficient collateral to seize");
+        }
 
         // ── 7. Seize collateral: borrower → liquidator ──
         let liq_addr = env.current_contract_address();
@@ -236,6 +253,44 @@ impl Liquidation {
         }
 
         seize_amount
+    }
+
+    /// Gross collateral units to seize for a repayment value, split into the
+    /// liquidator share and the protocol fee share:
+    /// `gross = repay_value * (10000 + bonus) / 10000` converted from USD via
+    /// the collateral price; `fee = bonus_value * fee_bps / 10000` converted
+    /// the same way; `seize = gross - fee`.
+    fn seize_breakdown(
+        repay_value: i128,
+        bonus_mult: i128,
+        fee_bps: u32,
+        coll_price: i128,
+    ) -> (i128, i128, i128) {
+        let seize_value_usd = repay_value.checked_mul(bonus_mult).expect("overflow") / 10_000i128;
+        let total = seize_value_usd
+            .checked_mul(10_000_000i128)
+            .expect("overflow")
+            / coll_price;
+        let bonus_bps = bonus_mult - 10_000i128;
+        let bonus_value_usd = repay_value.checked_mul(bonus_bps).expect("overflow") / 10_000i128;
+        let fee_value_usd = bonus_value_usd
+            .checked_mul(fee_bps as i128)
+            .expect("overflow")
+            / 10_000i128;
+        let fee_units = fee_value_usd.checked_mul(10_000_000i128).expect("overflow") / coll_price;
+        let liquidator_units = total.saturating_sub(fee_units);
+        (total, liquidator_units, fee_units)
+    }
+
+    /// Clamp a seize breakdown so the total taken from the borrower never
+    /// exceeds their collateral balance, keeping the fee bounded first.
+    fn clamp_to_collateral(total: i128, fee_units: i128, coll_balance: i128) -> (i128, i128, i128) {
+        if total <= coll_balance {
+            return (total, total.saturating_sub(fee_units), fee_units);
+        }
+        let fee = fee_units.min(coll_balance).max(0);
+        let seize = coll_balance - fee;
+        (coll_balance, seize, fee)
     }
 
     // ──────────────────────── Views ────────────────────────
@@ -295,7 +350,8 @@ impl Liquidation {
         env.invoke_contract(vault, &fn_name, args)
     }
 
-    /// Call `pool.repay_on_behalf(op, payer, borrower, asset, amount)`.
+    /// Call `pool.repay_on_behalf(op, payer, borrower, asset, amount)` and
+    /// return the amount actually repaid (the pool caps at outstanding debt).
     /// Uses the liquidation contract's own address as the operator
     /// so that the pool's `require_operator` check passes.
     fn pool_repay_on_behalf(
@@ -305,7 +361,7 @@ impl Liquidation {
         borrower: &Address,
         asset: &Symbol,
         amount: &i128,
-    ) {
+    ) -> i128 {
         let liq_addr = env.current_contract_address();
         let fn_name = Symbol::new(env, "repay_on_behalf");
         let args: Vec<Val> = soroban_sdk::vec![
@@ -316,7 +372,7 @@ impl Liquidation {
             asset.into_val(env),
             amount.into_val(env),
         ];
-        let _: i128 = env.invoke_contract(pool, &fn_name, args);
+        env.invoke_contract(pool, &fn_name, args)
     }
 
     /// Call `vault.seize(op, from, to, asset, amount)`.
@@ -1046,5 +1102,78 @@ mod tests {
             seized >= repay,
             "seized ({seized}) must be >= repay ({repay})"
         );
+    }
+
+    /// R-10: When the borrower's collateral cannot cover the requested
+    /// repayment plus bonus, liquidation scales repayment down to the
+    /// collateral available instead of reverting; residual debt stays as
+    /// bad debt on the pool.
+    #[test]
+    fn regression_insufficient_collateral_scales_repay() {
+        let te = setup_liq();
+        let borrower = Address::generate(&te.env);
+        let liquidator = Address::generate(&te.env);
+        fund_and_approve(&te, &borrower, 10_000_000i128);
+        fund_and_approve(&te, &liquidator, 10_000_000i128);
+        fund_lp(&te, 20_000i128);
+
+        // 1,000 collateral against 12,000 debt: deep bad debt.
+        te.pool_client
+            .supply_collateral(&borrower, &te.asset, &1_000i128);
+        te.pool_client
+            .borrow_raw(&te.liq_id, &borrower, &te.asset, &12_000i128);
+
+        let debt_before = te.pool_client.debt_of(&borrower, &te.asset);
+        let coll_before = te.vault_client.position(&borrower, &te.asset);
+        assert_eq!(coll_before, 1_000i128);
+
+        // Request the maximum close-factor amount (50% of 12,000 = 6,000).
+        // Full seize would be 6,300 > 1,000 collateral, so repayment must be
+        // scaled down to roughly 950.
+        let seized =
+            te.liq_contract
+                .liquidate(&liquidator, &borrower, &te.asset, &te.asset, &6_000i128);
+        assert!(seized > 0, "partial liquidation must succeed");
+        assert!(
+            seized <= coll_before,
+            "cannot seize more than borrower collateral"
+        );
+
+        let debt_after = te.pool_client.debt_of(&borrower, &te.asset);
+        let repaid = debt_before - debt_after;
+        assert!(
+            repaid > 0 && repaid <= 1_000,
+            "repayment must be based on actual repaid debt and bounded by collateral, repaid={repaid}"
+        );
+
+        let coll_after = te.vault_client.position(&borrower, &te.asset);
+        assert!(
+            coll_after < 50,
+            "collateral should be almost entirely seized, left={coll_after}"
+        );
+    }
+
+    /// R-11: A stale oracle price blocks liquidation instead of valuing
+    /// collateral/debt with outdated prices.
+    #[test]
+    fn regression_stale_oracle_price_blocks_liquidation() {
+        use soroban_sdk::testutils::Ledger;
+        let te = setup_liq();
+        let borrower = Address::generate(&te.env);
+        let liquidator = Address::generate(&te.env);
+        fund_and_approve(&te, &borrower, 10_000_000i128);
+        fund_and_approve(&te, &liquidator, 10_000_000i128);
+        fund_lp(&te, 20_000i128);
+        te.pool_client
+            .supply_collateral(&borrower, &te.asset, &10_000i128);
+        te.pool_client
+            .borrow_raw(&te.liq_id, &borrower, &te.asset, &12_000i128);
+
+        // Heartbeat is 300 ledgers; move past it so reports are stale.
+        te.env.ledger().set_sequence_number(400);
+        let out =
+            te.liq_contract
+                .try_liquidate(&liquidator, &borrower, &te.asset, &te.asset, &1_000i128);
+        assert!(out.is_err(), "stale oracle price must reject liquidation");
     }
 }

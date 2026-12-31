@@ -7,7 +7,10 @@
 > `cargo clippy --workspace --all-targets --locked -- -D warnings`,
 > `cargo test --workspace --locked` (123 tests), plus a release WASM build
 > whose hashes are checked against `verification/source-build.json`
-> (`node scripts/check-source-build.mjs`). CI pins Rust `1.91.0` so those
+> (`node scripts/build-wasm.mjs && node scripts/check-source-build.mjs`).
+> `build-wasm.mjs` remaps the absolute cargo-registry source path embedded in
+> soroban-sdk panic locations to `/cargo/registry/src`, so the same source
+> produces identical hashes on any machine or CI runner. CI pins Rust `1.91.0` so those
 > hashes stay reproducible.
 >
 > **Parity note:** the source-build manifest proves reproducibility of the

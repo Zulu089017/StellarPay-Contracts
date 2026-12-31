@@ -56,6 +56,9 @@ pub enum DataKey {
     /// `set_mint_rate_limit` so deployments can tune the circuit breaker
     /// without a redeploy and tests can exercise the branch with a small cap.
     MintRateLimit,
+    /// Monotonic counter mixed into unwrap nonces so multiple unwraps in the
+    /// same ledger cannot collide.
+    UnwrapCounter,
 }
 
 #[contracttype]
@@ -188,6 +191,15 @@ impl LendingController {
         nonce: u64,
     ) {
         Self::require_not_paused(&env);
+        if amount <= 0 {
+            panic!("amount must be positive");
+        }
+        if chain_id == 0 {
+            panic!("invalid chain_id");
+        }
+        if amount > i64::MAX as i128 {
+            panic!("amount out of range");
+        }
         Self::require_bridge(
             &env,
             &attestations,
@@ -199,7 +211,7 @@ impl LendingController {
             nonce,
         );
         Self::check_and_bump_nonce(&env, &salt);
-        Self::check_mint_rate(&env);
+        Self::check_mint_rate(&env, amount);
 
         // Cross-contract call: mint wrapped tokens on the treasury contract.
         // The wrapped_asset contract gated by the registered minter (which is
@@ -926,7 +938,10 @@ impl LendingController {
         payload.append(&Bytes::from_slice(env, b"OWRP"));
         payload.append(&Bytes::from_slice(env, &chain_id.to_le_bytes()));
         payload.append(&Bytes::from_slice(env, &source_addr.to_array()));
-        let amt_i64 = amount as i64; // saturating cast; production should bounds-check
+        if amount < 0 || amount > i64::MAX as i128 {
+            panic!("amount out of range");
+        }
+        let amt_i64 = amount as i64;
         payload.append(&Bytes::from_slice(env, &amt_i64.to_le_bytes()));
         let to_xdr = to.to_xdr(env);
         // NOTE: The precise XDR length depends on the soroban-sdk version
@@ -954,7 +969,10 @@ impl LendingController {
             .set(&DataKey::Nonce(salt.clone()), &true);
     }
 
-    fn check_mint_rate(env: &Env) {
+    /// Amount-based per-hour circuit breaker: accumulates the raw minted
+    /// amount in the rolling ledger window and rejects any wrap that would
+    /// push the window total above the configured cap.
+    fn check_mint_rate(env: &Env, amount: i128) {
         const MAX_PER_HOUR: i128 = 1_000_000_000_000; // 10B in 7 dec — default cap
         const WINDOW_LEDGERS: u64 = 1_800; // ~1 hour at 5s/ledger
         let cap: i128 = env
@@ -968,26 +986,24 @@ impl LendingController {
             .instance()
             .get(&DataKey::MintWindowStart)
             .unwrap_or(now);
-        let count: i128 = env
+        let mut count: i128 = env
             .storage()
             .instance()
             .get(&DataKey::MintWindowCount)
             .unwrap_or(0);
         if now.saturating_sub(start) > WINDOW_LEDGERS {
+            count = 0;
             env.storage()
                 .instance()
                 .set(&DataKey::MintWindowStart, &now);
-            env.storage()
-                .instance()
-                .set(&DataKey::MintWindowCount, &1i128);
-            return;
         }
-        if count >= cap {
+        let next = count.checked_add(amount).expect("mint window overflow");
+        if next > cap {
             panic!("mint rate exceeded");
         }
         env.storage()
             .instance()
-            .set(&DataKey::MintWindowCount, &(count + 1));
+            .set(&DataKey::MintWindowCount, &next);
     }
 
     fn gen_nonce(env: &Env) -> BytesN<32> {
@@ -995,9 +1011,19 @@ impl LendingController {
         // actually populated (copy_from_slice panics on length mismatch).
         let seq = u64::from(env.ledger().sequence()).to_be_bytes();
         let ts = env.ledger().timestamp().to_be_bytes();
+        // Ledger sequence + timestamp are identical for multiple unwraps in
+        // the same ledger; a monotonic counter keeps each nonce unique.
+        let counter: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::UnwrapCounter)
+            .unwrap_or(0);
+        let next = counter.checked_add(1).expect("unwrap nonce overflow");
+        env.storage().instance().set(&DataKey::UnwrapCounter, &next);
         let mut buf = [0u8; 32];
         buf[..8].copy_from_slice(&seq);
         buf[8..16].copy_from_slice(&ts);
+        buf[16..24].copy_from_slice(&next.to_be_bytes());
         BytesN::from_array(env, &buf)
     }
 
@@ -1274,8 +1300,8 @@ mod tests {
         );
     }
 
-    /// **C-3:** The rate of `wrap` calls cannot exceed the configured per-hour
-    /// cap (circuit breaker) over the window.
+    /// **C-3:** Total minted amount per window cannot exceed the configured
+    /// per-hour cap (circuit breaker).
     #[test]
     #[should_panic]
     fn invariant_C3_mint_rate_limit_enforced() {
@@ -1289,8 +1315,9 @@ mod tests {
             ],
             &1u32,
         );
-        // Tighten the circuit breaker so the test can trip it.
-        ctrl.set_mint_rate_limit(&ctrl.admin_set().admins, &3i128);
+        // Tighten the amount-based circuit breaker so the test can trip it:
+        // 2 x 1,000 fits under the 2,500 cap, the third wrap exceeds it.
+        ctrl.set_mint_rate_limit(&ctrl.admin_set().admins, &2_500i128);
 
         let chain_id = 1u32;
         let src = BytesN::from_array(&env, &[4u8; 32]);
@@ -1298,7 +1325,7 @@ mod tests {
             &env,
             "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
         );
-        // Three mints fit under the cap…
+        // Two mints fit under the cap; the third trips it…
         for i in 0u8..3 {
             let salt = BytesN::from_array(&env, &[i; 32]);
             let sig = valid_attestation(&env, &signer, chain_id, &src, 1_000i128, &to, &salt, 7u64);
@@ -1312,17 +1339,23 @@ mod tests {
                 &7u64,
             );
         }
-        // …the fourth exceeds it.
-        let salt4 = BytesN::from_array(&env, &[9u8; 32]);
-        let sig4 = valid_attestation(&env, &signer, chain_id, &src, 1_000i128, &to, &salt4, 7u64);
+    }
+
+    #[test]
+    #[should_panic(expected = "amount must be positive")]
+    fn invariant_wrap_rejects_zero_amount() {
+        let TestEnv { env, ctrl, .. } = setup();
+        let src = BytesN::from_array(&env, &[4u8; 32]);
+        let salt = BytesN::from_array(&env, &[2u8; 32]);
+        let fake_attestations = attestations(&env, 0, &BytesN::from_array(&env, &[0u8; 64]));
         ctrl.wrap(
-            &attestations(&env, 0, &sig4),
-            &chain_id,
+            &fake_attestations,
+            &1u32,
             &src,
-            &1_000i128,
-            &to,
-            &salt4,
-            &7u64,
+            &0i128,
+            &Address::generate(&env),
+            &salt,
+            &0u64,
         );
     }
 
