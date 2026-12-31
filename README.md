@@ -34,7 +34,7 @@ plus the Solidity `Bridge` used on the EVM source chains.
 ## Deployed addresses (preserved, do not change)
 
 Current deployment: **2026-11-04 snapshot** (7 contracts, built with
-soroban-sdk 27.0.6). The current tree pins **soroban-sdk 29.0.1**, so its build
+soroban-sdk 27.0.6). The current tree pins **soroban-sdk 30.1.0**, so its build
 hashes differ from what is live; parity is **not** claimed for the current
 source until an authorized redeploy is independently verified. Full table, WASM
 hashes and transaction hashes: [`DEPLOYMENTS.md`](DEPLOYMENTS.md) and
@@ -62,7 +62,8 @@ npm run verify -- --wasm-dir target/wasm32v1-none/release --strict
 
 | Tool     | Version                  | Why                                                                          |
 | -------- | ------------------------ | ---------------------------------------------------------------------------- |
-| Rust     | 1.91.0 + `wasm32v1-none` | soroban-sdk 29.0.1 toolchain; see [`BUILD_ENV_NOTES.md`](BUILD_ENV_NOTES.md) |
+| Rust     | 1.101.0 + `wasm32v1-none` | soroban-sdk 30.1.0 toolchain; see [`BUILD_ENV_NOTES.md`](BUILD_ENV_NOTES.md) |
+| stellar-cli | 30.1.0 (x86_64 Linux) | Required for `soroban-sdk 30` WASM builds (`stellar contract build`) |
 | Node.js  | >= 20 (CI pins 22)       | Hardhat config, deploy and verify scripts                                    |
 | Python 3 | any 3.9+                 | `scripts/validate-sep1.py` (optional)                                        |
 
@@ -86,8 +87,8 @@ npm test               # cargo test + hardhat test
 npm run lint           # cargo fmt --check + clippy -D warnings
 ```
 
-The Rust suite is the primary gate: **130 tests** passed on 2026-12-15 with
-Rust 1.91.0 / `wasm32v1-none` across 9 test binaries. The Hardhat suite has
+The Rust suite is the primary gate: **130 tests** passed on 2026-12-31 with
+Rust 1.101.0 and soroban-sdk 30.1.0 across 9 test binaries. The Hardhat suite has
 **22 passing** tests. Source-build hashes for all 8 WASM artifacts are recorded
 in [`verification/source-build.json`](verification/source-build.json) and
 checked by `node scripts/build-wasm.mjs && node scripts/check-source-build.mjs`

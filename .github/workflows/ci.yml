@@ -17,14 +17,16 @@ jobs:
     name: Soroban (Rust)
     runs-on: ubuntu-latest
     env:
-      SOROBAN_SDK_BUILD_SYSTEM_SUPPORTS_SPEC_SHAKING_V2: "1"
+      # soroban-sdk 30 requires a build system that reports stellar-cli >= 30.
+      STELLAR_CLI_VERSION: "30.1.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # soroban-sdk has MSRV 1.91.0 and its build.rs rejects
       # `wasm32-unknown-unknown` on newer toolchains, so `wasm32v1-none` is
-      # required. See BUILD_ENV_NOTES.md.
+      # required. stellar-cli 30.1.0 refuses to build contracts with rustc
+      # 1.91.0, so CI pins 1.101.0. See BUILD_ENV_NOTES.md.
       # Pinned for reproducible WASM hashes (verification/source-build.json).
-      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           targets: wasm32v1-none
           components: rustfmt, clippy
@@ -40,6 +42,11 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
+      - name: Install stellar-cli v30.1.0
+        run: |
+          curl -sSfL https://github.com/stellar/stellar-cli/releases/download/v30.1.0/stellar-cli-30.1.0-x86_64-unknown-linux-gnu.tar.gz -o /tmp/stellar-cli.tar.gz
+          echo "3b63e324c205273d06bced9a629b8b797b39bd160c75badfc261cebf0fcba67b  /tmp/stellar-cli.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/stellar-cli.tar.gz -C /usr/local/bin stellar
       - name: Build release WASM (reproducible path remapping)
         run: node scripts/build-wasm.mjs
       - name: Verify source-build hashes

@@ -1,32 +1,32 @@
 # Build Environment Notes
 
-> **Status (2026-12-13): RESOLVED.** The Soroban workspace builds, lints, and
-> tests cleanly with **soroban-sdk 29.0.1** (pinned as `soroban-sdk = "=29.0.1"`
-> in `Cargo.toml`). All CI commands pass: `cargo fmt --all -- --check`,
+> **Status (2026-12-31): soroban-sdk 30.1.0 build.** The Soroban workspace builds,
+> lints, and tests cleanly with **soroban-sdk 30.1.0** (pinned as
+> `soroban-sdk = "=30.1.0"` in `Cargo.toml`). All CI commands pass:
+> `cargo fmt --all -- --check`,
 > `cargo check --workspace --locked --target wasm32v1-none --release`,
 > `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-> `cargo test --workspace --locked` (123 tests), plus a release WASM build
+> `cargo test --workspace --locked` (130 tests), plus a release WASM build
 > whose hashes are checked against `verification/source-build.json`
 > (`node scripts/build-wasm.mjs && node scripts/check-source-build.mjs`).
+>
+> **Toolchain gate (sdk 30):** `soroban-sdk 30` requires a build system that
+> reports `stellar-cli` v30+ and shakes the contract spec. CI installs
+> **stellar-cli 30.1.0** and invokes `stellar contract build` through
+> `scripts/build-wasm.mjs`. stellar-cli 30.1.0 refuses rustc 1.91.0, so CI pins
+> Rust **1.101.0** with the `wasm32v1-none` target instead of 1.91.0. CI sets
+> `STELLAR_CLI_VERSION=30.1.0` so the direct wasm-target `cargo check` step
+> passes the SDK build script gate.
+>
 > `build-wasm.mjs` remaps the absolute cargo-registry source path embedded in
 > soroban-sdk panic locations to `/cargo/registry/src`, so the same source
-> produces identical hashes on any machine or CI runner. CI pins Rust `1.91.0` so those
-> hashes stay reproducible.
+> produces identical hashes on any machine or CI runner.
 >
 > **Parity note:** the source-build manifest proves reproducibility of the
 > *local* build, not equality with testnet. The live 2026-11-04 deployment was
-> built with soroban-sdk 27.0.6 + stellar-cli spec shaking, so its hashes
-> differ from this tree's 29.0.1 build. `.github/workflows/parity.yml` is a
-> manual, read-only gate to re-check after an authorized redeploy.
->
-> **WASM build toolchain gate:** `stellar contract build` (CLI 25.2.0) rejects
-> rustc 1.91.0, while `soroban-sdk 29.0.1` requires rustc 1.91.0 and refuses a
-> plain wasm `cargo build` unless
-> `SOROBAN_SDK_BUILD_SYSTEM_SUPPORTS_SPEC_SHAKING_V2=1` is set (the CI env
-> var). The latter produces a wasm without CLI spec shaking — fine for
-> reproducibility/hash checks, not necessarily byte-identical to a
-> `stellar contract build` output. A compatible CLI + rustc pair is required
-> before redeploying.
+> built with soroban-sdk 27.0.6, so its hashes differ from this tree's 30.1.0
+> build. `.github/workflows/parity.yml` is a manual, read-only gate to re-check
+> after an authorized redeploy.
 >
 > The committed `contracts/Cargo.lock` resolves **both** `ed25519-dalek 2.2.0`
 > and `3.0.0` (and both `rand_core 0.6.4` and `0.10.1`) side by side — the old
