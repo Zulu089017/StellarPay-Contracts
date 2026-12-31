@@ -12,8 +12,9 @@
 #
 # Requires:
 #   • Rust toolchain with the wasm32v1-none target installed
+#   • stellar-cli v30.1.0 on PATH (soroban-sdk 30 requires CLI v30+)
 #     (see BUILD_ENV_NOTES.md)
-#   • `npm ci` in this repository (@stellar/stellar-sdk v16)
+#   • `npm ci` in this repository (@stellar/stellar-sdk v17)
 #   • Secrets in .env (gitignored; auto-generated if absent)
 # ──────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
@@ -21,7 +22,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 echo "▶ Building WASMs (wasm32v1-none, release)..."
-cargo build --workspace --locked --target wasm32v1-none --release
+node "${REPO_ROOT}/scripts/build-wasm.mjs"
 
 echo "▶ Deploying to testnet via stellar-sdk v16..."
 node "${REPO_ROOT}/scripts/deploy-testnet.mjs"

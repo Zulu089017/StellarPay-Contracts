@@ -34,7 +34,7 @@ plus the Solidity `Bridge` used on the EVM source chains.
 ## Deployed addresses (preserved, do not change)
 
 Current deployment: **2026-11-04 snapshot** (7 contracts, built with
-soroban-sdk 27.0.6). The current tree pins **soroban-sdk 29.0.1**, so its build
+soroban-sdk 27.0.6). The current tree pins **soroban-sdk 30.1.0**, so its build
 hashes differ from what is live; parity is **not** claimed for the current
 source until an authorized redeploy is independently verified. Full table, WASM
 hashes and transaction hashes: [`DEPLOYMENTS.md`](DEPLOYMENTS.md) and
@@ -60,11 +60,12 @@ npm run verify -- --wasm-dir target/wasm32v1-none/release --strict
 
 ## Prerequisites
 
-| Tool     | Version                  | Why                                                                          |
-| -------- | ------------------------ | ---------------------------------------------------------------------------- |
-| Rust     | 1.91.0 + `wasm32v1-none` | soroban-sdk 29.0.1 toolchain; see [`BUILD_ENV_NOTES.md`](BUILD_ENV_NOTES.md) |
-| Node.js  | >= 20 (CI pins 22)       | Hardhat config, deploy and verify scripts                                    |
-| Python 3 | any 3.9+                 | `scripts/validate-sep1.py` (optional)                                        |
+| Tool        | Version                   | Why                                                                          |
+| ----------- | ------------------------- | ---------------------------------------------------------------------------- |
+| Rust        | 1.101.0 + `wasm32v1-none` | soroban-sdk 30.1.0 toolchain; see [`BUILD_ENV_NOTES.md`](BUILD_ENV_NOTES.md) |
+| stellar-cli | 30.1.0 (x86_64 Linux)     | Required for `soroban-sdk 30` WASM builds (`stellar contract build`)         |
+| Node.js     | >= 22 (CI pins 22)        | Hardhat 3 config, deploy and verify scripts                                  |
+| Python 3    | any 3.9+                  | `scripts/validate-sep1.py` (optional)                                        |
 
 ## Build and test
 
@@ -86,8 +87,8 @@ npm test               # cargo test + hardhat test
 npm run lint           # cargo fmt --check + clippy -D warnings
 ```
 
-The Rust suite is the primary gate: **130 tests** passed on 2026-12-15 with
-Rust 1.91.0 / `wasm32v1-none` across 9 test binaries. The Hardhat suite has
+The Rust suite is the primary gate: **130 tests** passed on 2026-12-31 with
+Rust 1.101.0 and soroban-sdk 30.1.0 across 9 test binaries. The Hardhat suite has
 **22 passing** tests. Source-build hashes for all 8 WASM artifacts are recorded
 in [`verification/source-build.json`](verification/source-build.json) and
 checked by `node scripts/build-wasm.mjs && node scripts/check-source-build.mjs`
@@ -145,9 +146,10 @@ verification/   testnet lifecycle evidence
   ignored with rationale in `.cargo/audit.toml`.
 - `npm audit --audit-level=high` is blocking for the EVM toolchain: 0
   high/critical as of 2026-12-31, with `axios ^1.23.0`, `ws ^8.23.4`, `lodash`,
-  `serialize-javascript` and `tmp` overridden. The remaining 12 moderate
-  findings are dev tooling (Hardhat/ethers v5 stack); the fix needs a breaking
-  Hardhat 3 upgrade and is not done yet.
+  `serialize-javascript`, `tmp` and `zod` overridden. The EVM toolchain is on
+  Hardhat 3 (`hardhat-toolbox-mocha-ethers`), so no high/critical findings
+  remain; the 11 remaining low/moderate findings are dev-only (minimatch/glob,
+  mocha and elliptic via OpenZeppelin upgrades-core).
 - CodeQL analyzes Rust and TypeScript; Dependabot tracks Cargo, npm and GitHub
   Actions. Branch protection (`main`), secret scanning, push protection,
   Dependabot alerts and read-only default workflow permissions are enabled and

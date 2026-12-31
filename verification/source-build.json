@@ -1,63 +1,63 @@
 {
-  "description": "Reproducible hashes for the Soroban workspace built from this revision. Generated on 2026-12-13; re-generate with `node scripts/check-source-build.mjs --write` after an intentional contract change.",
-  "soroban_sdk": "29.0.1",
-  "rustc": "1.91.0",
-  "cargo": "1.91.0",
+  "description": "Reproducible hashes for the Soroban workspace built from this revision. Generated on 2026-12-31; re-generate with `node scripts/check-source-build.mjs --write` after an intentional contract change.",
+  "soroban_sdk": "30.1.0",
+  "rustc": "1.101.0",
+  "cargo": "1.101.0",
   "target": "wasm32v1-none",
   "profile": "release",
   "build_env": {
-    "SOROBAN_SDK_BUILD_SYSTEM_SUPPORTS_SPEC_SHAKING_V2": "1",
-    "RUSTFLAGS": "--remap-path-prefix=$CARGO_HOME/registry/src=/cargo/registry/src --remap-path-prefix=<repo-root>=/workspace"
+    "STELLAR_CLI_VERSION": "30.1.0",
+    "CARGO_BUILD_RUSTFLAGS": "--remap-path-prefix=$CARGO_HOME/registry/src=/cargo/registry/src --remap-path-prefix=<repo-root>=/workspace"
   },
-  "spec_shaking": false,
+  "spec_shaking": true,
   "deployed_parity": {
     "verified": false,
-    "reason": "The testnet deployment named in deployments/manifest.json was built with soroban-sdk 27.0.6 and stellar-cli spec shaking. This tree pins soroban-sdk 29.0.1, so local hashes differ by design. Parity with the live deployment cannot be claimed until contracts are redeployed with explicit authorization and the installed hashes are re-read from the network."
+    "reason": "The testnet deployment named in deployments/manifest.json was built with soroban-sdk 27.0.6 and stellar-cli spec shaking. This tree pins soroban-sdk 30.1.0, so local hashes differ by design. Parity with the live deployment cannot be claimed until contracts are redeployed with explicit authorization and the installed hashes are re-read from the network."
   },
   "contracts": {
     "collateral_vault": {
       "wasm": "collateral_vault.wasm",
-      "sha256": "b5075f4ecea80f2b8093b93b03fbed84b80d5b54a99683a9b7539250913b03e0",
-      "bytes": 21277
+      "sha256": "7b9db6d0f2650b38796f529dbb753dc3a5a689d7ec53da5a46a379daa1429e2b",
+      "bytes": 7470
     },
     "governance": {
       "wasm": "governance.wasm",
-      "sha256": "11fe3aaa41fb2d333513a926841107a3c7cce98c2a5a583cd1e07d6b9402ed86",
-      "bytes": 23890
+      "sha256": "b60abe418526de46fb45d4c94bbcb185414837feafeb3656457dd89cd3329bac",
+      "bytes": 10672
     },
     "lending_controller": {
       "wasm": "lending_controller.wasm",
-      "sha256": "78ddb1ce5e15ced73288c45d1b0d1cf2e010b2e2ce82e9a799dcc76c14f93db9",
-      "bytes": 52214
+      "sha256": "cafe7626a46c9a4e90961b8d9b70da83cfef8a1ed1cdedfc961fb24f657f94d4",
+      "bytes": 22110
     },
     "lending_pool": {
       "wasm": "lending_pool.wasm",
-      "sha256": "023ea0de1b2928cccc0e267cf54bcb51f26320ab01441920a06cc295efb11c97",
-      "bytes": 54798
+      "sha256": "8761db235cc72b6cb2aa6acd35551f1f99a43feb5d832dedd4f19dbf40946eb3",
+      "bytes": 29616
     },
     "liquidation": {
       "wasm": "liquidation.wasm",
-      "sha256": "0c055ff853c53365f7e2999bf36352268db004cf457805cb3ee7edacc7bd8f05",
-      "bytes": 23224
+      "sha256": "0a0639dca3768a5f9be78429e1277ba8922d817c71147b1aec685d3a485df85e",
+      "bytes": 11256
     },
     "oracle": {
       "wasm": "oracle.wasm",
-      "sha256": "88003d7395a13146b5f72a256cffb2b781a3a815db58d4eb05c2ecd44cc1a5c1",
-      "bytes": 29086
+      "sha256": "6400cbbb8ac157312d92af2b4f02953f44c3387e33d993a1a84a1aa6f63a3189",
+      "bytes": 13209
     },
     "rewards": {
       "wasm": "rewards.wasm",
-      "sha256": "c4f179195c2dea754f7d1bea24a92f5e02d8a8325b4a9a712e19b5452f40d0eb",
-      "bytes": 23901
+      "sha256": "204e6f19dee5fe75c5b9713c9479e7125477b4ebf317bc949aab899a78383f90",
+      "bytes": 11206
     },
     "wrapped_asset": {
       "wasm": "wrapped_asset.wasm",
-      "sha256": "05a015fd403db76c780a78f1bbbf5596eade9e307f3cacd7eec3a58907957437",
-      "bytes": 18695
+      "sha256": "473b65c124e45ff9ea2497e8887c90c46e051e36c5e9e776249d89807c01020a",
+      "bytes": 6104
     }
   },
   "reproducible_build": {
     "script": "scripts/build-wasm.mjs",
-    "note": "soroban-sdk embeds absolute registry source paths in panic locations; scripts/build-wasm.mjs remaps them so hashes are identical across machines and CI."
+    "note": "soroban-sdk embeds absolute registry source paths in panic locations; scripts/build-wasm.mjs invokes stellar-cli with path remapping so hashes are identical across machines and CI."
   }
 }

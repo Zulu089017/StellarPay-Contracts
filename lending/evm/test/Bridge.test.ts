@@ -1,5 +1,10 @@
 import { expect } from "chai";
-import { ethers, upgrades } from "hardhat";
+import hre from "hardhat";
+import { upgrades } from "@openzeppelin/hardhat-upgrades";
+
+const connection = await hre.network.create();
+const { ethers } = connection;
+const upgradesApi = await upgrades(hre, connection);
 
 // ──────────────────────── EIP-712 type definitions ─────────────────────
 // MUST match `RELEASE_TYPEHASH` in `Bridge.sol` byte-for-byte:
@@ -34,7 +39,11 @@ async function signRelease(
   stellarTxHash: string,
   nonce: bigint,
 ) {
-  const domain = { ...EIP712_DOMAIN, chainId, verifyingContract: bridgeAddress };
+  const domain = {
+    ...EIP712_DOMAIN,
+    chainId,
+    verifyingContract: bridgeAddress,
+  };
   const value = { token, recipient, amount, stellarTxHash, nonce };
   const sig = await signer.signTypedData(domain, EIP712_TYPES, value);
   return { sig };
@@ -62,7 +71,7 @@ describe("Bridge", () => {
       attester3.address,
     ];
     const threshold = opts?.threshold ?? 2;
-    const bridge = await upgrades.deployProxy(
+    const bridge = await upgradesApi.deployProxy(
       Bridge,
       [attesters, threshold],
       {
@@ -125,7 +134,9 @@ describe("Bridge", () => {
     );
 
     await expect(
-      bridge.connect(user).lock(await token.getAddress(), amount, stellarDest, salt),
+      bridge
+        .connect(user)
+        .lock(await token.getAddress(), amount, stellarDest, salt),
     )
       .to.emit(bridge, "Locked")
       .withArgs(
@@ -179,7 +190,7 @@ describe("Bridge", () => {
           stellarDest,
           salt,
         ),
-    ).to.be.reverted; // OZ Pausable reverts without a custom error
+    ).to.be.revert(ethers); // OZ Pausable reverts without a custom error
   });
 
   it("rejects burn when paused (B-6)", async () => {
@@ -193,12 +204,18 @@ describe("Bridge", () => {
     await expect(
       bridge
         .connect(user)
-        .burn(await token.getAddress(), ethers.parseEther("10"), stellarDest, salt),
-    ).to.be.reverted; // OZ Pausable reverts without a custom error
+        .burn(
+          await token.getAddress(),
+          ethers.parseEther("10"),
+          stellarDest,
+          salt,
+        ),
+    ).to.be.revert(ethers); // OZ Pausable reverts without a custom error
   });
 
   it("rejects release when paused even with a valid quorum (B-6)", async () => {
-    const { owner, attester1, attester2, recipient, token, bridge } = await deploy();
+    const { owner, attester1, attester2, recipient, token, bridge } =
+      await deploy();
     const amount = ethers.parseEther("1");
     const stellarTxHash = ethers.hexlify(ethers.randomBytes(32));
     const nonce = 1n;
@@ -238,7 +255,7 @@ describe("Bridge", () => {
           nonce,
           [sig1, sig2],
         ),
-    ).to.be.reverted; // OZ Pausable reverts without a custom error
+    ).to.be.revert(ethers); // OZ Pausable reverts without a custom error
   });
 
   it("rejects zero destination (B-2: invalid dest)", async () => {
@@ -453,7 +470,6 @@ describe("Bridge", () => {
     ).to.be.revertedWithCustomError(bridge, "Bridge__NotAttester");
   });
 
-
   it("release rejects replay of the same stellarTxHash", async () => {
     const { attester1, attester2, recipient, token, bridge } = await deploy();
     const amount = ethers.parseEther("1");
@@ -545,7 +561,8 @@ describe("Bridge", () => {
   });
 
   it("release rejects disabled token and out-of-range amount", async () => {
-    const { owner, attester1, attester2, recipient, token, bridge } = await deploy();
+    const { owner, attester1, attester2, recipient, token, bridge } =
+      await deploy();
     const chainId = (await ethers.provider.getNetwork()).chainId;
     const stellarTxHash = ethers.hexlify(ethers.randomBytes(32));
     const amount = ethers.parseEther("1");
@@ -585,7 +602,12 @@ describe("Bridge", () => {
 
     await bridge
       .connect(owner)
-      .setTokenConfig(await token.getAddress(), false, ethers.parseEther("0.01"), ethers.parseEther("10000"));
+      .setTokenConfig(
+        await token.getAddress(),
+        false,
+        ethers.parseEther("0.01"),
+        ethers.parseEther("10000"),
+      );
     await expect(
       bridge
         .connect(recipient)
@@ -603,9 +625,7 @@ describe("Bridge", () => {
   it("setTokenConfig validates token and amount range", async () => {
     const { owner, token, bridge } = await deploy();
     await expect(
-      bridge
-        .connect(owner)
-        .setTokenConfig(ethers.ZeroAddress, true, 1n, 10n),
+      bridge.connect(owner).setTokenConfig(ethers.ZeroAddress, true, 1n, 10n),
     ).to.be.revertedWithCustomError(bridge, "Bridge__InvalidToken");
     await expect(
       bridge
@@ -624,12 +644,15 @@ describe("Bridge", () => {
     await expect(
       bridge
         .connect(owner)
-        .setAttesters([attester1.address, attester1.address, attester2.address], 2),
+        .setAttesters(
+          [attester1.address, attester1.address, attester2.address],
+          2,
+        ),
     ).to.be.revertedWithCustomError(bridge, "Bridge__DuplicateAttester");
 
     const Bridge = await ethers.getContractFactory("Bridge");
     await expect(
-      upgrades.deployProxy(Bridge, [[attester1.address], 1], {
+      upgradesApi.deployProxy(Bridge, [[attester1.address], 1], {
         initializer: "initialize",
         unsafeAllow: ["constructor"],
       }),
@@ -652,10 +675,7 @@ describe("Bridge", () => {
     await expect(
       bridge
         .connect(owner)
-        .setAttesters(
-          [attester1.address, ethers.ZeroAddress],
-          1,
-        ),
+        .setAttesters([attester1.address, ethers.ZeroAddress], 1),
     ).to.be.revertedWithCustomError(bridge, "Bridge__ZeroAttester");
   });
 
@@ -674,7 +694,7 @@ describe("Bridge", () => {
       bridge
         .connect(user)
         .setAttesters([attester1.address, attester2.address], 1),
-    ).to.be.reverted; // OZ Ownable revert
+    ).to.be.revert(ethers); // OZ Ownable revert
   });
 });
 
@@ -694,6 +714,6 @@ describe("WrappedToken", () => {
     );
     await expect(
       token.connect(user).mint(recipient.address, ethers.parseEther("1")),
-    ).to.be.reverted; // OZ Ownable revert
+    ).to.be.revert(ethers); // OZ Ownable revert
   });
 });

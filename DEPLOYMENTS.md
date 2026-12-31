@@ -7,7 +7,7 @@
 > `apps/web/public/.well-known/stellar.toml`.
 >
 > **Current testnet deployment:** 2026-11-04 snapshot (`v2`, soroban-sdk 27.0.6 —
-> **not** the current tree, which pins 29.0.1). **Previous deployment:**
+> **not** the current tree, which pins 30.1.0). **Previous deployment:**
 > 2026-08-09 (`v1`, superseded — preserved below)
 
 ## Current deployment — 2026-11-04
@@ -39,27 +39,26 @@ The contracts listed above were deployed from the 2026-11-04 working tree using
 **soroban-sdk 27.0.6** and stellar-cli spec shaking; with that pinned toolchain
 the installed WASM matched the build 6/6.
 
-The current tree pins **soroban-sdk 29.0.1** (see `Cargo.toml`), so a local
+The current tree pins **soroban-sdk 30.1.0** (see `Cargo.toml`), so a local
 build legitimately produces **different** hashes. The current source is **not**
 what is live on testnet, and this repository does not claim otherwise.
 
-| Contract | Installed (2026-11-04) | Local build (sdk 29.0.1, no spec shaking) |
+| Contract | Installed (2026-11-04) | Local build (sdk 30.1.0, stellar-cli spec shaking) |
 | -------- | ---------------------- | ----------------------------------------- |
-| `collateral_vault` | `b99dc9e77fd69b8f…` | `7f147d5edb1f5484…` |
-| `lending_pool` | `93b934c619687102…` | `b056f2a97dcdda2d…` |
-| `oracle` | `70e8c5c71bd31caa…` | `68fda27d649cd726…` |
-| `liquidation` | `697df92e91c2f8a0…` | `640d6ac78a5a1416…` |
-| `lending_controller` | `844c37d59213e602…` | `89bc14aeb161ea22…` |
-| `wrapped_asset` | `bb1a07685315a49d…` | `95bb71455f0c50d6…` |
+| `collateral_vault` | `b99dc9e77fd69b8f…` | `7b9db6d0f2650b38…` |
+| `lending_pool` | `93b934c619687102…` | `8761db235cc72b6c…` |
+| `oracle` | `70e8c5c71bd31caa…` | `6400cbbb8ac15731…` |
+| `liquidation` | `697df92e91c2f8a0…` | `0a0639dca3768a5f…` |
+| `lending_controller` | `844c37d59213e602…` | `cafe7626a46c9a4e…` |
+| `wrapped_asset` | `bb1a07685315a49d…` | `473b65c124e45ff9…` |
 
 Reproducible source-build hashes and the exact toolchain/flags are recorded in
 [`verification/source-build.json`](verification/source-build.json). Verify them
 with:
 
 ```bash
-export PATH="$HOME/.cargo/bin:$PATH"
-SOROBAN_SDK_BUILD_SYSTEM_SUPPORTS_SPEC_SHAKING_V2=1 \
-  cargo build --workspace --locked --target wasm32v1-none --release
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"  # stellar-cli 30.1.0 on PATH
+node scripts/build-wasm.mjs
 node scripts/check-source-build.mjs --wasm-dir target/wasm32v1-none/release
 ```
 
@@ -75,10 +74,10 @@ Parity for the **current** source can only be re-established by an authorized
 redeploy that installs these WASMs (or a `stellar contract build` output with
 spec shaking) and then re-reading the installed hashes from the network.
 
-Local WASM sizes (sdk 29.0.1, no spec shaking): `wrapped_asset` 18,695 B ·
-`liquidation` 22,098 B · `oracle` 26,676 B · `lending_pool` 53,778 B ·
-`lending_controller` 51,448 B · `collateral_vault` 21,293 B · `governance`
-23,890 B · `rewards` 23,901 B.
+Local WASM sizes (sdk 30.1.0, stellar-cli spec shaking): `wrapped_asset` 6,104 B ·
+`liquidation` 11,256 B · `oracle` 13,209 B · `lending_pool` 29,616 B ·
+`lending_controller` 22,110 B · `collateral_vault` 7,470 B · `governance`
+10,672 B · `rewards` 11,206 B.
 
 ### Deployment transactions (21, all successful)
 
@@ -143,7 +142,7 @@ Full log:
 | Admin account `GC3IFS…OUPY` exists on Stellar testnet        | ✅ verified      | Friendbot funding tx `c96adc85…`; Horizon `GET /accounts/{admin}` returns 200                                                       |
 | 7 Soroban contracts created and initialized                  | ✅ verified      | 21 successful transactions; `verifyOnChain` in the deploy script requires non-empty instance storage for all 7                      |
 | The contract IDs above exist in ledger state                 | ✅ verified      | `node scripts/verify-deployments.mjs` → all 7 resolve; `lastModifiedLedgerSeq` 5551410–5551423                                      |
-| Deployed WASM equals this working tree's build               | ⚠ **stale**      | Was 6/6 for the 2026-11-04 snapshot (sdk 27.0.6). Current tree pins sdk 29.0.1 → hashes differ; no parity claimed until an authorized redeploy + re-read |
+| Deployed WASM equals this working tree's build               | ⚠ **stale**      | Was 6/6 for the 2026-11-04 snapshot (sdk 27.0.6). Current tree pins sdk 30.1.0 → hashes differ; no parity claimed until an authorized redeploy + re-read |
 | Cross-contract wiring (pool/vault operators, minter, oracle) | ✅ verified      | `add_operator`/`set_minter` transactions listed in the e2e evidence JSON; `lending_controller` borrow→pool→vault path executed live |
 | Live lending lifecycle                                       | ✅ verified      | supply → borrow → interest → repay → withdraw, plus pause and liquidation cases (table above)                                       |
 | `app.spg.xyz` (hosted dashboard)                             | ❌ unavailable   | No DNS record; `spg.xyz` resolves to an unrelated third-party site. Not claimed.                                                    |
@@ -208,7 +207,7 @@ Two independent causes, both confirmed:
 
 The 2026-11-04 deployment avoids problem 1 by deploying under a **new admin
 keypair** (new contract IDs) from the then-pinned toolchain, which is why parity
-was 6/6 for that snapshot. The tree has since moved to soroban-sdk 29.0.1, so
+was 6/6 for that snapshot. The tree has since moved to soroban-sdk 30.1.0, so
 that parity no longer describes the current source (see above).
 
 ## EVM Testnet (Sepolia / Polygon Amoy)

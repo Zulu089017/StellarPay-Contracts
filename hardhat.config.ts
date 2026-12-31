@@ -1,5 +1,5 @@
-import { HardhatUserConfig } from "hardhat/config";
-import "@nomicfoundation/hardhat-toolbox";
+import { configVariable, defineConfig } from "hardhat/config";
+import hardhatToolboxMochaEthers from "@nomicfoundation/hardhat-toolbox-mocha-ethers";
 // `@openzeppelin/hardhat-upgrades` adds `upgrades.deployProxy` /
 // `upgrades.upgradeProxy` / `upgrades.manifest` so the upgradeable
 // `Bridge` contract (which uses `_disableInitializers()` in its
@@ -7,14 +7,15 @@ import "@nomicfoundation/hardhat-toolbox";
 // being initialised directly on the implementation. Without this
 // plugin, `bridge.initialize(...)` in the test fixture reverts with
 // OZ 5.x's `InvalidInitialization()`.
-import "@openzeppelin/hardhat-upgrades";
+import hardhatUpgrades from "@openzeppelin/hardhat-upgrades";
 import * as dotenv from "dotenv";
 
 dotenv.config();
 
 const DEPLOYER_PK = process.env.DEPLOYER_PK ?? "";
 const SEPOLIA_RPC = process.env.SEPOLIA_RPC ?? "https://rpc.sepolia.org";
-const MUMBAI_RPC = process.env.MUMBAI_RPC ?? "https://rpc-mumbai.maticvigil.com";
+const MUMBAI_RPC =
+  process.env.MUMBAI_RPC ?? "https://rpc-mumbai.maticvigil.com";
 
 // Only wire `accounts` when a deploy key is present. Hardhat's config
 // validation (HH8) rejects empty/invalid private keys even for
@@ -22,7 +23,8 @@ const MUMBAI_RPC = process.env.MUMBAI_RPC ?? "https://rpc-mumbai.maticvigil.com"
 // DEPLOYER_PK to be set.
 const accounts = DEPLOYER_PK ? [DEPLOYER_PK] : undefined;
 
-const config: HardhatUserConfig = {
+export default defineConfig({
+  plugins: [hardhatToolboxMochaEthers, hardhatUpgrades],
   paths: {
     sources: "./lending/evm",
     tests: "./lending/evm/test",
@@ -48,29 +50,28 @@ const config: HardhatUserConfig = {
   },
   networks: {
     hardhat: {
+      type: "edr-simulated",
+      chainType: "l1",
       chainId: 31337,
     },
     sepolia: {
+      type: "http",
+      chainType: "l1",
       url: SEPOLIA_RPC,
       accounts,
       chainId: 11155111,
     },
     mumbai: {
+      type: "http",
+      chainType: "l1",
       url: MUMBAI_RPC,
       accounts,
       chainId: 80001,
     },
   },
-  etherscan: {
-    apiKey: {
-      sepolia: process.env.ETHERSCAN_API_KEY ?? "",
-      polygonMumbai: process.env.POLYGONSCAN_API_KEY ?? "",
+  verify: {
+    etherscan: {
+      apiKey: configVariable("ETHERSCAN_API_KEY"),
     },
   },
-  gasReporter: {
-    enabled: !!process.env.REPORT_GAS,
-    currency: "USD",
-  },
-};
-
-export default config;
+});
