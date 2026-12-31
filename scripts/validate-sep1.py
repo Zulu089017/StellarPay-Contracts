@@ -140,8 +140,12 @@ def main() -> int:
 
     # Documentation
     doc = data.get("DOCUMENTATION", {})
-    for fld in ("ORG_NAME", "ORG_URL", "ORG_DESCRIPTION", "ORG_OFFICIAL_EMAIL"):
+    for fld in ("ORG_NAME", "ORG_URL", "ORG_DESCRIPTION"):
         check(doc.get(fld), f"[DOCUMENTATION] {fld} present")
+    # ORG_OFFICIAL_EMAIL / ORG_TWITTER are optional in SEP-1. If an email is
+    # set it must not point at an unowned domain such as spg.xyz.
+    email = str(doc.get("ORG_OFFICIAL_EMAIL", ""))
+    check("spg.xyz" not in email, f"[DOCUMENTATION] ORG_OFFICIAL_EMAIL not on an unowned domain ({email or 'unset'})")
     check(
         str(doc.get("ORG_URL", "")).startswith("https://"),
         f"ORG_URL is https ({doc.get('ORG_URL')})",
