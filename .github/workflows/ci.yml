@@ -87,12 +87,15 @@ jobs:
           key: hardhat-${{ hashFiles('package-lock.json') }}
       - run: npx hardhat compile
       - run: npx hardhat test
-      - name: Slither static analysis
-        uses: crytic/slither-action@b52cc1cbfee9ca3e8722dd5224299d16c9a6b80f # v0.4.2
+      # Slither 0.11.4 does not read Hardhat 3 build-info files and its action
+      # image is Python 3.9, so run the pinned analyzer directly on Python 3.12.
+      # crytic-compile maps Hardhat 3 `project/...` source names to the repo root;
+      # the `project` symlink lets those names resolve to the real sources.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          target: .
-          solc-version: 0.8.24
-          # <= 0.11.4: the action image is python:3.9 and 0.11.5+ needs 3.10.
-          slither-version: 0.11.4
-          fail-on: low
-          slither-args: --filter-paths "node_modules|openzeppelin"
+          python-version: "3.12"
+      - name: Slither static analysis
+        run: |
+          python -m pip install --disable-pip-version-check slither-analyzer==0.11.6
+          ln -s . project
+          slither . --compile-force-framework hardhat --fail-low --filter-paths "node_modules|openzeppelin"

@@ -9,7 +9,7 @@
     "url": "https://github.com/Zulu089017/StellarPay-Contracts.git"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "scripts": {
     "build": "npm run build:soroban && npm run compile:evm",
@@ -30,22 +30,24 @@
     "check:source-build": "node scripts/check-source-build.mjs"
   },
   "devDependencies": {
-    "@nomicfoundation/hardhat-toolbox": "^5.0.0",
     "@openzeppelin/contracts": "^5.0.2",
     "@openzeppelin/contracts-upgradeable": "^5.0.2",
-    "@openzeppelin/hardhat-upgrades": "^3.9.0",
+    "@openzeppelin/hardhat-upgrades": "^4.1.0",
     "@stellar/stellar-sdk": "^17.5.0",
     "dotenv": "^18.0.10",
-    "hardhat": "^2.29.1",
+    "hardhat": "^3.25.0",
     "prettier": "^3.3.3",
     "ts-node": "^10.9.2",
-    "typescript": "~5.9.3"
+    "typescript": "~7.1.2",
+    "@nomicfoundation/hardhat-toolbox-mocha-ethers": "^4.0.0"
   },
   "overrides": {
     "axios": "^1.23.0",
     "ws": "^8.23.4",
     "lodash": "^4.18.1",
     "serialize-javascript": "^7.1.5",
-    "tmp": "^0.2.7"
-  }
+    "tmp": "^0.2.7",
+    "zod": "^4.6.6"
+  },
+  "type": "module"
 }
